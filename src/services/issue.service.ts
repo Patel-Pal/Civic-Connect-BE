@@ -1,3 +1,4 @@
+import { AlertSettings } from "../models/AlertSettings.js";
 import fs from "node:fs";
 import path from "node:path";
 import { type PipelineStage, Types } from "mongoose";
@@ -59,6 +60,11 @@ export async function serializeIssues(issues: IssueLean[], viewer: Viewer) {
     return {
       id,
       code: i.code,
+      team: i.team ?? null,
+      round: i.round ?? 0,
+      myObservation: viewer.userId ? i.votes?.[observationKey(i, viewer.userId)] ?? null : null,
+      confirmedCount: Object.entries(i.votes ?? {}).filter(([key, answer]) =>
+        key.startsWith("original_") && answer === "present").length,
       title: i.title,
       description: i.description,
       address: i.address,
@@ -74,6 +80,8 @@ export async function serializeIssues(issues: IssueLean[], viewer: Viewer) {
       imageUrl: i.imageUrl ? viewer.base + i.imageUrl : null,
       distanceMeters: i.distanceMeters === undefined ? null : Math.round(i.distanceMeters),
       history: [...i.history].reverse().map((h, index) => ({
+        team: h.team ?? null,
+        imageUrl: h.imageUrl ? viewer.base + h.imageUrl : null,
         title: h.title,
         description: h.description,
         status: h.status,
@@ -106,7 +114,7 @@ export interface ListQuery {
   status?: Status;
   since?: Date;
   q?: string;
-  sort: "nearest" | "newest" | "relevant";
+  sort: "nearest" | "newest" | "support" | "relevant";
   page: number;
   limit: number;
 }
@@ -119,7 +127,7 @@ export async function listIssues(query: ListQuery, viewer: Viewer) {
   if (query.since) match.createdAt = { $gte: query.since };
   if (query.q) {
     const rx = new RegExp(escapeRegex(query.q), "i");
-    match.$or = [{ title: rx }, { address: rx }, { code: rx }];
+    match.$or = [{ title: rx }, { address: rx }, { code: rx }, { category: { $in: Object.keys(CATEGORY_LABELS).filter(k => rx.test(CATEGORY_LABELS[k as Category]) || rx.test(k)) } }];
   }
 
   const pipeline: PipelineStage[] = [];
@@ -147,6 +155,7 @@ export async function listIssues(query: ListQuery, viewer: Viewer) {
     },
   });
   const sort: Record<string, 1 | -1> =
+    query.sort === "support" ? { supporterCount: -1, createdAt: -1, _id: 1 } :
     query.sort === "nearest" && hasGeo
       ? { distanceMeters: 1, _id: 1 }
       : query.sort === "relevant"
@@ -219,12 +228,16 @@ export interface NewIssue {
   createdAt?: Date;
 }
 
-export async function createIssue(input: NewIssue): Promise<IssueLean> {
-  if (input.imageUrl) {
-    if (!UPLOAD_PATH.test(input.imageUrl) || !fs.existsSync(path.join(env.uploadDir, path.basename(input.imageUrl)))) {
+function validatePhoto(imageUrl?: string) {
+  if (imageUrl) {
+    if (!UPLOAD_PATH.test(imageUrl) || !fs.existsSync(path.join(env.uploadDir, path.basename(imageUrl)))) {
       throw new ApiError(400, "Photo not found. Upload it again.");
     }
   }
+}
+
+export async function createIssue(input: NewIssue): Promise<IssueLean> {
+  validatePhoto(input.imageUrl);
   const at = input.createdAt ?? new Date();
   const doc = await Issue.create({
     code: await nextIssueCode(),
@@ -241,45 +254,55 @@ export async function createIssue(input: NewIssue): Promise<IssueLean> {
     createdAt: at,
   });
   const issue = doc.toObject() as IssueLean;
-  await notifyNearby(issue);
+  await notifyIssue(issue, String(issue.reporterId), false);
   return issue;
 }
 
-/** Alerts every user with a saved place whose radius covers the new issue. */
-async function notifyNearby(issue: IssueLean): Promise<void> {
-  const places = await AlertPlace.aggregate<{ userId: Types.ObjectId; label: string }>([
-    {
-      $geoNear: {
-        near: { type: "Point", coordinates: [...issue.location.coordinates] },
-        distanceField: "dist",
-        spherical: true,
-        maxDistance: MAX_RADIUS_METERS,
-        query: { userId: { $ne: issue.reporterId } },
-      },
-    },
-    { $match: { $expr: { $lte: ["$dist", "$radiusMeters"] } } },
+async function notifyIssue(issue: IssueLean, actor: string, update: boolean) {
+  await AlertSettings.init();
+  const near: IIssue["location"] = { type: "Point", coordinates: [...issue.location.coordinates] };
+  const geo = { $geoNear: { near, distanceField: "dist", spherical: true, maxDistance: MAX_RADIUS_METERS } };
+  const [places, nearby, followers] = await Promise.all([
+    AlertPlace.aggregate([geo]),
+    AlertSettings.aggregate([geo, { $set: { radiusMeters: { $ifNull: ["$radiusMeters", 500] } } }, { $match: { near: true, $expr: { $lte: ["$dist", "$radiusMeters"] } } }]),
+    update ? IssueFollow.find({ issueId: issue._id }).select("userId").lean() : [],
   ]);
-  const seen = new Set<string>();
-  const alerts = [];
-  for (const place of places) {
-    const key = String(place.userId);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    alerts.push({
-      userId: place.userId,
-      issueId: issue._id,
-      type: "nearby_issue" as const,
-      title: `New ${CATEGORY_LABELS[issue.category].toLowerCase()} reported nearby`,
-      locationLabel: issue.address || issue.title,
-      category: issue.category,
-      source: `Saved place \u00B7 ${place.label}`,
-      createdAt: issue.createdAt,
-    });
+  const recipients = new Map<string, Set<string>>();
+  function add(id: Types.ObjectId, reason: string) {
+    const key = String(id);
+    if (!recipients.has(key)) recipients.set(key, new Set());
+    recipients.get(key)!.add(reason);
   }
+  nearby.forEach(p => add(p.userId, "Near you"));
+  if (update) {
+    followers.forEach(f => add(f.userId, "Following"));
+    add(issue.reporterId, "Your report");
+  }
+  const ids = [...recipients.keys(), ...places.map(p => p.userId)];
+  const settings = await AlertSettings.find({ userId: { $in: ids } }).lean();
+  const prefs = new Map(settings.map(p => [String(p.userId), p]));
+  for (const place of places) {
+    const p = prefs.get(String(place.userId));
+    if (p?.places !== false && place.dist <= (p?.radiusMeters ?? place.radiusMeters)) {
+      add(place.userId, "Saved place · " + place.label);
+    }
+  }
+  recipients.delete(actor);
+  const alerts = [...recipients].filter(([id]) => !update || prefs.get(id)?.updates !== false)
+    .map(([userId, reasons]) => ({
+      userId, issueId: issue._id, category: issue.category,
+      type: update ? "status_change" : "nearby_issue",
+      title: update ? issue.title + " · " + STATUS_LABELS[issue.status]
+        : "New " + CATEGORY_LABELS[issue.category].toLowerCase() + " reported nearby",
+      locationLabel: issue.address || issue.title,
+      source: [...reasons].join(" · "),
+      createdAt: update ? new Date() : issue.createdAt,
+    }));
   if (alerts.length) await Alert.insertMany(alerts);
 }
 
 const STATUS_NOTES: Record<Status, string> = {
+  unconfirmed: "Awaiting resident verification",
   open: "Issue reopened for review",
   in_progress: "Assigned to a field team",
   repair_submitted: "Repair completed, awaiting resident confirmation",
@@ -287,12 +310,14 @@ const STATUS_NOTES: Record<Status, string> = {
   disputed: "Resolution disputed, under review",
 };
 
-export async function changeStatus(ref: string, actorId: string, status: Status, note?: string) {
+export async function changeStatus(ref: string, actorId: string, status: Status, note?: string, team?: string, imageUrl?: string) {
+  validatePhoto(imageUrl);
   const issue = await findIssue(ref);
-  if (issue.status === status) {
+  if (issue.status === status && !note && !team && !imageUrl) {
     throw new ApiError(409, `Issue is already ${STATUS_LABELS[status].toLowerCase()}`);
   }
   const entry = {
+    team: team ?? issue.team, imageUrl,
     title: STATUS_LABELS[status],
     description: note?.trim() || STATUS_NOTES[status],
     status,
@@ -300,29 +325,47 @@ export async function changeStatus(ref: string, actorId: string, status: Status,
   };
   const updated = await Issue.findOneAndUpdate(
     { _id: issue._id, status: issue.status },
-    { $set: { status }, $push: { history: entry } },
+    {
+      $set: { status, ...(team && { team }) },
+      ...(status === "repair_submitted" && issue.status !== status && { $inc: { round: 1 } }),
+      $push: { history: entry },
+    },
     { new: true },
   ).lean<IssueLean>();
   if (!updated) throw new ApiError(409, "Issue was just updated. Reload and try again.");
 
-  const followers = await IssueFollow.find({ issueId: issue._id }).select("userId").lean();
-  const recipients = new Map<string, string>();
-  followers.forEach(f => recipients.set(String(f.userId), "Following"));
-  recipients.set(String(issue.reporterId), "Your report");
-  recipients.delete(actorId);
-  if (recipients.size) {
-    await Alert.insertMany(
-      [...recipients].map(([userId, source]) => ({
-        userId: toObjectId(userId),
-        issueId: issue._id,
-        type: "status_change" as const,
-        title: `${issue.title} is now ${STATUS_LABELS[status].toLowerCase()}`,
-        locationLabel: issue.address || issue.title,
-        category: issue.category,
-        source,
-      })),
-    );
-  }
+  await notifyIssue(updated, actorId, true);
+  return updated;
+}
+
+function isRepair(issue: IssueLean) {
+  return ["repair_submitted", "unconfirmed", "disputed", "resolved"].includes(issue.status);
+}
+
+function observationKey(issue: IssueLean, userId: string) {
+  return (isRepair(issue) ? "repair_" + (issue.round ?? 0) : "original") + "_" + userId;
+}
+
+export async function observe(ref: string, userId: string, answer: string, round: number) {
+  const issue = await findIssue(ref);
+  if (String(issue.reporterId) === userId) throw new ApiError(403, "Cannot verify your own report");
+  if (issue.category === "notice" || ["resolved", "disputed"].includes(issue.status)
+      || round !== (issue.round ?? 0)) throw new ApiError(409, "Verification unavailable. Refresh the issue.");
+  const valid = isRepair(issue) ? ["fixed", "still_there"] : ["present", "absent"];
+  if (answer !== "unsure" && !valid.includes(answer)) throw new ApiError(400, "Invalid answer for this phase");
+  const dispute = answer === "still_there";
+  const updated = await Issue.findOneAndUpdate(
+    { _id: issue._id, status: issue.status, round: issue.round ?? { $exists: false } },
+    {
+      $set: { ["votes." + observationKey(issue, userId)]: answer, ...(dispute && { status: "disputed" }) },
+      ...(dispute && { $push: { history: {
+        title: "Disputed", description: "Resident says the issue remains. Review requested.",
+        status: "disputed", at: new Date(),
+      } } }),
+    }, { new: true },
+  ).lean<IssueLean>();
+  if (!updated) throw new ApiError(409, "Refresh the issue before voting");
+  if (dispute) await notifyIssue(updated, userId, true);
   return updated;
 }
 

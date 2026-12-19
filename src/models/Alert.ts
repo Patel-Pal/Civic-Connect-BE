@@ -21,7 +21,7 @@ const alertSchema = new Schema<IAlert>(
     title: { type: String, required: true, maxlength: 200 },
     locationLabel: { type: String, default: "", maxlength: 300 },
     category: { type: String, enum: CATEGORIES, required: true },
-    source: { type: String, default: "", maxlength: 80 },
+    source: { type: String, default: "", maxlength: 1500 },
     isRead: { type: Boolean, default: false },
   },
   { timestamps: { createdAt: true, updatedAt: false } },

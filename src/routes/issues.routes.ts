@@ -4,6 +4,7 @@ import { body, matchedData, param, query } from "express-validator";
 import { env } from "../config/env.js";
 import { optionalAuth, requireAuth, requireRole } from "../middleware/auth.js";
 import {
+  observe,
   changeStatus,
   createIssue,
   findIssue,
@@ -17,6 +18,19 @@ import {
 import { ApiError } from "../utils/apiError.js";
 import { normalizeCategory, normalizeStatus } from "../utils/categories.js";
 import { baseUrl, wrap } from "../utils/http.js";
+
+const photoField = () => body("imageUrl")
+    .optional({ values: "null" })
+    .isString()
+    .customSanitizer(v => {
+      try {
+        return new URL(v, "http://placeholder.invalid").pathname;
+      } catch {
+        return "";
+      }
+    })
+    .custom(v => UPLOAD_PATH.test(v))
+    .withMessage("Upload the photo first and send the returned imageUrl");
 
 export const issuesRouter = Router();
 
@@ -61,7 +75,7 @@ issuesRouter.get(
     .withMessage("Unknown status"),
   query("since").optional().custom(v => parseSince(v) !== null).withMessage("Check your since filter"),
   query("q").optional().isString().trim().isLength({ max: 100 }),
-  query("sort").optional().isIn(["nearest", "newest", "relevant"]),
+  query("sort").optional().isIn(["nearest", "newest", "support", "relevant"]),
   query("page").optional().isInt({ min: 1, max: 10000 }).toInt(),
   query("limit").optional().isInt({ min: 1, max: 100 }).toInt(),
   wrap(async req => {
@@ -105,18 +119,7 @@ issuesRouter.post(
   body("latitude").isFloat({ min: -90, max: 90 }).toFloat().withMessage("Check the location"),
   body("longitude").isFloat({ min: -180, max: 180 }).toFloat().withMessage("Check the location"),
   body("locationLabel").optional({ values: "falsy" }).isString().trim().isLength({ max: 300 }),
-  body("imageUrl")
-    .optional({ values: "null" })
-    .isString()
-    .customSanitizer(v => {
-      try {
-        return new URL(v, "http://placeholder.invalid").pathname;
-      } catch {
-        return "";
-      }
-    })
-    .custom(v => UPLOAD_PATH.test(v))
-    .withMessage("Upload the photo first and send the returned imageUrl"),
+  photoField(),
   wrap(async req => {
     const b = matchedData(req, { locations: ["body"] });
     const issue = await createIssue({
@@ -129,6 +132,7 @@ issuesRouter.post(
       imageUrl: b.imageUrl || undefined,
       reporterId: req.userId!,
     });
+    await setFollow(String(issue._id), req.userId!, true);
     return await serializeIssue(issue, viewerOf(req));
   }, 201),
 );
@@ -155,10 +159,23 @@ issuesRouter.patch(
   requireRole("officer", "moderator"),
   issueRef,
   body("status").custom(v => normalizeStatus(v) !== null).withMessage("Choose a valid status"),
+  photoField(),
+  body("team").optional().isString().trim().isLength({ min: 1, max: 100 }),
   body("note").optional({ values: "falsy" }).isString().trim().isLength({ max: 500 }),
   wrap(async req => {
     const b = matchedData(req, { locations: ["body"] });
-    const issue = await changeStatus(req.params.id as string, req.userId!, normalizeStatus(b.status)!, b.note);
+    const issue = await changeStatus(req.params.id as string, req.userId!, normalizeStatus(b.status)!, b.note, b.team, b.imageUrl);
+    return { issue: await serializeIssue(issue, viewerOf(req)) };
+  }),
+);
+
+issuesRouter.put(
+  "/:id/observation", requireAuth, issueRef,
+  body("answer").isString().isIn(["present", "absent", "fixed", "still_there", "unsure"]),
+  body("round").isInt({ min: 0 }).toInt(),
+  wrap(async req => {
+    const { answer, round } = matchedData(req);
+    const issue = await observe(req.params.id as string, req.userId!, answer, round);
     return { issue: await serializeIssue(issue, viewerOf(req)) };
   }),
 );

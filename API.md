@@ -10,12 +10,8 @@ the endpoint works without a token but fills in `isSaved` / `isSupported` when o
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| POST | `/auth/register` | no | Send a sign-up OTP. Body: `name`, `email`, `password`. |
-| POST | `/auth/verify-otp` | no | `email`, `purpose` (`signUp` or `forgotPassword`), `otp`. Sign-up returns `{token, user}`. |
-| POST | `/auth/resend-otp` | no | `email`, `purpose`. |
+| POST | `/auth/register` | no | Creates a session and returns `{token, user}`. Body: `name`, `email`, `password`. |
 | POST | `/auth/login` | no | `email`, `password`. Returns `{token, user}`. |
-| POST | `/auth/forgot-password` | no | `email`. |
-| POST | `/auth/reset-password` | no | `email`, `otp`, `newPassword`. |
 | GET | `/auth/me` | yes | Current user. |
 | POST | `/auth/logout` | yes | Revoke this session. |
 | POST | `/auth/change-password` | yes | `currentPassword`, `newPassword`. Revokes all sessions. |
@@ -24,12 +20,12 @@ the endpoint works without a token but fills in `isSaved` / `isSupported` when o
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET | `/issues` | optional | Nearby issues. Query: `lat`, `lng` (both or neither), `radius` (m, default 50000), `category`, `status`, `since` (`24h`, `7d`, `30d` or ISO date), `q`, `sort` (`nearest`, `newest`, `relevant`), `page`, `limit` (max 100). Returns `{issues, page, limit, total, hasMore}`. |
+| GET | `/issues` | optional | Nearby issues. Query: `lat`, `lng` (both or neither), `radius` (m, default 50000), `category`, `status`, `since` (`24h`, `7d`, `30d` or ISO date), `q`, `sort` (`nearest`, `newest`, `support`, `relevant`), `page`, `limit` (max 100). Returns `{issues, page, limit, total, hasMore}`. |
 | GET | `/issues/:id` | optional | One issue by id or code (`CC-1001`). Returns `{issue}`. |
-| POST | `/issues` | yes | Report an issue. Body: `category`, `title`, `description?`, `latitude`, `longitude`, `locationLabel?`, `imageUrl?` (from `/uploads`). Returns the issue (201). |
+| POST | `/issues` | yes | Report an issue. Body: `category`, `title`, `description?`, `latitude`, `longitude`, `locationLabel?`, `imageUrl?` (from `/uploads`). Automatically follows the report and returns the issue (201). |
 | POST / DELETE | `/issues/:id/support` | yes | Support or withdraw support. Idempotent. Returns `{issue}`. |
 | POST / DELETE | `/issues/:id/follow` | yes | Follow or unfollow. Idempotent. Returns `{issue}`. |
-| PATCH | `/issues/:id/status` | officer, moderator | Body: `status`, `note?`. Adds a history entry and alerts followers and the reporter. |
+| PATCH | `/issues/:id/status` | officer, moderator | Body: `status`, `note?`, `team?`, `imageUrl?`. Adds a history entry and alerts followers and the reporter. |
 | POST | `/uploads` | yes | `multipart/form-data`, field `photo` (JPEG, PNG or WebP, 5 MB max). Returns `{imageUrl}`. |
 
 Issue fields: `id, code, title, description, address, category, status, latitude, longitude,
@@ -38,8 +34,23 @@ reportedAt, supporterCount, isSupported, isSaved, isMine, imageUrl, distanceMete
 
 Categories: `pothole, garbage, water_leakage, street_lights, lighting, drainage, tree, notice, other`.
 Input also accepts aliases such as `waterLeakage`, `potholes` and `plantTreeIssues`.
-Statuses: `open, in_progress, repair_submitted, resolved, disputed`.
+Statuses: `open, in_progress, repair_submitted, resolved, disputed, unconfirmed`.
 `GET /meta/categories` lists both with labels.
+
+## Resident verification and repair history
+
+Authenticated `PUT /issues/:id/observation` takes `{"round":0,"answer":"present"}` and returns `{issue}`.
+Read the current `round` from the issue first. Open and in-progress issues accept `present`, `absent` or `unsure`.
+Repair submitted and unconfirmed issues accept `fixed`, `still_there` or `unsure`.
+Each answer replaces that resident's previous answer in the phase. Only original `present` answers count
+toward `confirmedCount`. The existing `supporterCount` remains separate. The viewer sees `myObservation`.
+Reporters cannot verify their own issues. Notices, resolved cases and disputes are closed to voting.
+
+Entering repair submitted starts a new round. Stale rounds return 409. A `still_there` answer
+opens a dispute, adds history and triggers updates. Officers decide when to resolve a case.
+Use the status endpoint with an uploaded photo URL and team name for evidence.
+History entries include `team` and `imageUrl`. A new note or assignment can keep the same status.
+Search includes category labels. Use `sort=support` for descending supporter count.
 
 ## Current user
 
@@ -48,6 +59,16 @@ Statuses: `open, in_progress, repair_submitted, resolved, disputed`.
 | GET | `/users/me/issues` | yes | My reports. Query: `page`, `limit`. |
 | GET | `/users/me/followed-issues` | yes | Followed issues. Optional `lat`, `lng` add `distanceMeters`. |
 | PATCH | `/users/me` | yes | `name?`, `phone?`. Returns `{user}`. |
+
+## Alert settings
+
+Authenticated `GET` and `PATCH /users/me/alert-settings` read and partially update preferences.
+Send `latitude` and `longitude` together to set a private proximity point or `clearLocation: true` to remove it.
+The switches `near`, `places` and `updates` default to true. Set `digest` to true to let the client hide
+the unread dot without marking alerts as read. It defaults to false.
+An optional `radiusMeters` (100–5000) overrides the 500 m point default and individual saved-place radii.
+Updates reach nearby residents, followers and reporters unless disabled. Matching reasons share one alert.
+Actors do not receive alerts for their own actions.
 
 ## Alert places
 

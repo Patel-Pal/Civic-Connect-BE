@@ -16,6 +16,7 @@ export const STATUSES = [
   "in_progress",
   "repair_submitted",
   "resolved",
+  "unconfirmed",
   "disputed",
 ] as const;
 export type Status = (typeof STATUSES)[number];
@@ -37,6 +38,7 @@ export const STATUS_LABELS: Record<Status, string> = {
   in_progress: "In Progress",
   repair_submitted: "Repair submitted",
   resolved: "Resolved",
+  unconfirmed: "Unconfirmed",
   disputed: "Disputed",
 };
 
@@ -73,6 +75,7 @@ const STATUS_ALIASES: Record<string, Status> = {
   in_progress: "in_progress",
   repair_submitted: "repair_submitted",
   resolved: "resolved",
+  unconfirmed: "unconfirmed",
   disputed: "disputed",
 };
 

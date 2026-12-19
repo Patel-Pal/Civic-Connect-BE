@@ -20,7 +20,7 @@ export function toPlaceJson(p: Lean<IAlertPlace>) {
 
 export async function listPlaces(userId: string) {
   const places = await AlertPlace.find({ userId: oid(userId) })
-    .sort({ createdAt: 1 })
+    .sort({ createdAt: 1, _id: 1 })
     .lean<Lean<IAlertPlace>[]>();
   return { places: places.map(toPlaceJson) };
 }

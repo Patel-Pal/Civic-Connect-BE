@@ -5,6 +5,8 @@ export interface IHistoryEntry {
   title: string;
   description: string;
   status: Status;
+  team?: string;
+  imageUrl?: string;
   at: Date;
 }
 
@@ -18,6 +20,9 @@ export interface IIssue {
   location: { type: "Point"; coordinates: [number, number] };
   imageUrl?: string;
   reporterId: Types.ObjectId;
+  team?: string;
+  round?: number;
+  votes?: Record<string, string>;
   supporterCount: number;
   history: IHistoryEntry[];
   createdAt: Date;
@@ -29,6 +34,8 @@ const historySchema = new Schema<IHistoryEntry>(
     title: { type: String, required: true, maxlength: 120 },
     description: { type: String, default: "", maxlength: 500 },
     status: { type: String, enum: STATUSES, required: true },
+    team: String,
+    imageUrl: String,
     at: { type: Date, required: true, default: Date.now },
   },
   { _id: false },
@@ -56,6 +63,9 @@ const issueSchema = new Schema<IIssue>(
     },
     imageUrl: { type: String, maxlength: 200 },
     reporterId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    team: String,
+    round: { type: Number, default: 0 },
+    votes: { type: Schema.Types.Mixed, default: {} },
     supporterCount: { type: Number, default: 0, min: 0 },
     history: { type: [historySchema], default: [] },
   },

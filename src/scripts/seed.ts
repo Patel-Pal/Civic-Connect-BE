@@ -10,6 +10,7 @@
 import mongoose from "mongoose";
 import { connectDb } from "../db/mongoose.js";
 import { Alert } from "../models/Alert.js";
+import { AlertSettings } from "../models/AlertSettings.js";
 import { AlertPlace } from "../models/AlertPlace.js";
 import { Issue } from "../models/Issue.js";
 import { IssueFollow, IssueSupport } from "../models/IssueLinks.js";
@@ -77,6 +78,7 @@ async function main() {
   const issueIds = owned.map(i => i._id);
   await Promise.all([
     Alert.deleteMany({ $or: [{ userId: { $in: ids } }, { issueId: { $in: issueIds } }] }),
+    AlertSettings.deleteMany({ userId: { $in: ids } }),
     AlertPlace.deleteMany({ userId: { $in: ids } }),
     IssueSupport.deleteMany({ $or: [{ userId: { $in: ids } }, { issueId: { $in: issueIds } }] }),
     IssueFollow.deleteMany({ $or: [{ userId: { $in: ids } }, { issueId: { $in: issueIds } }] }),

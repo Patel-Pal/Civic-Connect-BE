@@ -174,6 +174,7 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     assert.equal(created.status, "open");
     assert.equal(created.imageUrl, uploaded.imageUrl);
     assert.equal(created.isMine, true);
+    assert.equal(created.isSaved, true);
 
     const mine = await call("GET", "/api/users/me/issues", { token: ravi });
     assert.equal(mine.issues[0].id, created.id);
@@ -232,6 +233,47 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     await call("DELETE", `/api/alert-places/${created.id}`, { token: ravi, status: 404 });
     await call("DELETE", `/api/alert-places/${created.id}`, { token: asha });
     assert.equal((await call("GET", "/api/alert-places", { token: asha })).places.length, 2);
+  });
+
+  await t.test("pin alerts, verification, evidence, dispute and resubmission", async () => {
+    const settings = "/api/users/me/alert-settings";
+    const prefs = { latitude: 21.19, longitude: 72.8, radiusMeters: 250, digest: true };
+    await call("PATCH", settings, { token: ravi, body: { latitude: 10 }, status: 400 });
+    await call("PATCH", settings, { token: ravi, body: prefs });
+    assert.equal((await call("GET", settings, { token: ravi })).digest, true);
+    const report = await call("POST", "/api/issues", {
+      token: asha, status: 201, body: { title: "Road damage", category: "pothole", latitude: 21.191, longitude: 72.8 },
+    });
+    const url = "/api/issues/" + report.id;
+    const alerts = async () => (await call("GET", "/api/alerts", { token: ravi })).alerts.filter(a => a.issueId === report.id);
+    assert.equal((await alerts())[0].source, "Near you");
+    const vote = async (answer, round, status = 200, token = ravi) =>
+      (await call("PUT", url + "/observation", { token, body: { answer, round }, status }))?.issue;
+    await vote("present", 0, 403, asha);
+    assert.equal((await vote("present", 0)).confirmedCount, 1);
+    assert.equal((await vote("present", 0)).confirmedCount, 1);
+    assert.equal((await vote("unsure", 0)).confirmedCount, 0);
+    await vote("fixed", 0, 400);
+    const form = new FormData();
+    form.append("photo", new Blob([PNG], { type: "image/png" }), "repair.png");
+    const { imageUrl } = await call("POST", "/api/uploads", { token: officer, raw: form, status: 201 });
+    const repair = async () => (await call("PATCH", url + "/status", {
+      token: officer, body: { status: "repair_submitted", team: "Roads", imageUrl },
+    })).issue;
+    const first = await repair();
+    assert.equal(first.team, "Roads");
+    assert.equal(first.history[0].imageUrl, imageUrl);
+    assert.equal((await alerts()).length, 2);
+    await call("PATCH", settings, { token: ravi, body: { updates: false } });
+    assert.equal((await vote("fixed", 1)).myObservation, "fixed");
+    assert.equal((await vote("still_there", 1)).status, "disputed");
+    await vote("fixed", 1, 409);
+    assert.equal((await repair()).round, 2);
+    await vote("fixed", 1, 409);
+    assert.equal((await alerts()).length, 2);
+    assert.equal((await call("PATCH", settings, { token: ravi, body: { clearLocation: true } })).latitude, null);
+    const results = await call("GET", "/api/issues?q=pothole&sort=support");
+    assert.ok(results.issues.some(i => i.id === report.id));
   });
 
   await t.test("profile, password change and metadata", async () => {
