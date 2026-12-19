@@ -12,6 +12,7 @@ function required(name: string): string {
 }
 
 export const env = {
+  cooldownDays: /^\d+$/.test(process.env.REOPEN_COOLDOWN_DAYS ?? "") ? Number(process.env.REOPEN_COOLDOWN_DAYS) : 7,
   port: Number(process.env.PORT ?? 4000),
   mongodbUri: required("MONGODB_URI"),
   jwtSecret: required("JWT_SECRET"),
@@ -25,6 +26,5 @@ export const env = {
   absentReviewThreshold: Math.max(1, Number(process.env.ABSENT_REVIEW_THRESHOLD) || 3),
   /** "Present" votes that verify a reporter's critical severity without an officer. */
   criticalConfirmations: Math.max(1, Number(process.env.CRITICAL_CONFIRMATIONS) || 2),
-  /** "Present" votes that make a report "community verified". */
-  communityVerifiedThreshold: Math.max(1, Number(process.env.COMMUNITY_VERIFIED_THRESHOLD) || 3),
+
 };

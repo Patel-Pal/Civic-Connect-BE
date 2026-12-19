@@ -4,7 +4,7 @@ import { body, matchedData, param, query } from "express-validator";
 import { env } from "../config/env.js";
 import { optionalAuth, requireAuth, requireRole } from "../middleware/auth.js";
 import {
-  observe,
+  observe, reopen,
   changeStatus,
   createIssue,
   findIssue,
@@ -200,5 +200,18 @@ issuesRouter.put(
     const { answer, round } = matchedData(req);
     const issue = await observe(req.params.id as string, req.userId!, answer, round);
     return { issue: await serializeIssue(issue, viewerOf(req)) };
+  }),
+);
+
+issuesRouter.post('/:id/reopen',requireAuth,requireRole('citizen'),issueRef,
+  body('round').isInt({min:0}).toInt(),
+  body('note').optional().isString().trim().isLength({max:500}),
+  body('imageUrl').optional().isString().customSanitizer(value=>{
+    try{return new URL(value,'http://placeholder.invalid').pathname;}catch{return 'invalid';}
+  }),
+  wrap(async req=>{
+    const b=matchedData(req,{locations:['body']});
+    const issue=await reopen(req.params.id as string,req.userId!,b.round,b.note??'',b.imageUrl);
+    return {issue:await serializeIssue(issue,viewerOf(req))};
   }),
 );

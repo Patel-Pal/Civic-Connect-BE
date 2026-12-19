@@ -28,6 +28,12 @@ export interface IIssue {
   imageUrl?: string;
   reporterId: Types.ObjectId;
   team?: string;
+  archives?: {actor:string; votes:Record<string,string>; hash?:string; round:number; result?:string; electorate?:string[]; voteEnd?:Date}[];
+  electorate?: string[];
+  voteEnd?: Date;
+  result?: 'verified' | 'unconfirmed' | 'disputed' | 'superseded';
+  closedAt?: Date;
+  reopens?: number;
   round?: number;
   votes?: Record<string, string>;
   /** Set when enough residents report the issue is not there. Cleared by an officer update. */
@@ -79,6 +85,11 @@ const issueSchema = new Schema<IIssue>(
     imageUrl: { type: String, maxlength: 200 },
     reporterId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
     team: String,
+    archives: {type:[Schema.Types.Mixed],default:undefined},
+    electorate: {type: [String], default: undefined},
+    voteEnd: {type: Date, index: true},
+    result: String, closedAt: Date,
+    reopens: {type: Number, default: 0},
     round: { type: Number, default: 0 },
     votes: { type: Schema.Types.Mixed, default: {} },
     reviewFlaggedAt: Date,

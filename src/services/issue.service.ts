@@ -1,4 +1,5 @@
 import { AlertSettings } from "../models/AlertSettings.js";
+import {createHash} from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { type PipelineStage, Types } from "mongoose";
@@ -21,7 +22,7 @@ import {
 } from "../utils/categories.js";
 import { escapeRegex } from "../utils/http.js";
 
-export type IssueLean = IIssue & { _id: Types.ObjectId; distanceMeters?: number };
+export type IssueLean = IIssue & { __v?:number; _id: Types.ObjectId; distanceMeters?: number };
 
 export interface Viewer {
   userId?: string;
@@ -58,13 +59,70 @@ async function viewerFlags(viewer: Viewer, issues: IssueLean[]) {
   return { supported, followed };
 }
 
+export function threshold(n: number) {
+  const percent = n <= 20 ? 50 : n <= 50 ? 40 : n <= 100 ? 30 : n <= 500 ? 20 : 10;
+  return { percent, required: Math.max(1, Math.ceil(n * percent / 100)) };
+}
+
+const day = 86400000;
+async function startVote(coordinates: number[], reporter: string, at: Date) {
+  const ids = await AlertSettings.distinct('userId', {
+    location: { $geoWithin: { $centerSphere: [coordinates, 500 / 6378100] } },
+  });
+  const eligible = await User.find({ _id: { $in: ids, $ne: reporter }, status: 'active', role: 'citizen' }).select('_id').lean();
+  return { electorate: eligible.map(u => String(u._id)), voteEnd: new Date(+at + 2 * day) };
+}
+
+function reopenAt(i: IssueLean) {
+  return new Date(+(i.closedAt ?? i.history.at(-1)?.at ?? i.updatedAt) + env.cooldownDays * day);
+}
+
+function voting(i: IssueLean, viewer: Viewer) {
+  if (i.category === 'notice') return null;
+  const n = i.electorate?.length ?? 0;
+  const closed = ['resolved','unconfirmed'].includes(i.status);
+  return { ...threshold(n), activeUsers: n, radiusMeters: 500, endsAt: i.voteEnd ?? null,
+    result: i.result ?? null, eligible: !!viewer.userId && !!i.electorate?.includes(viewer.userId),
+    reopens: i.reopens ?? 0, reopenLimit: 3, reopenAt: closed ? reopenAt(i) : null };
+}
+
+async function settle(i: IssueLean): Promise<IssueLean> {
+  if (i.category === 'notice' || !['open','in_progress'].includes(i.status) || i.result) return i;
+  if (!i.voteEnd) {
+    const snapshot = await startVote(i.location.coordinates,String(i.reporterId),i.createdAt);
+    const fresh = await Issue.findOneAndUpdate({_id:i._id,status:i.status,voteEnd:{$exists:false}},
+      {$set:snapshot},{new:true}).lean<IssueLean>();
+    return fresh ? settle(fresh) : findIssue(String(i._id));
+  }
+  if (+i.voteEnd > Date.now()) return i;
+  const yes = countVotes(i,'present'), no = countVotes(i,'absent');
+  const {required} = threshold(i.electorate?.length ?? 0);
+  const result = yes >= required ? (no >= required ? 'disputed' : 'verified') : 'unconfirmed';
+  const status = result === 'verified' ? i.status : result;
+  const title = result === 'verified' ? 'Community verified' : STATUS_LABELS[status];
+  const updated = await Issue.findOneAndUpdate({_id:i._id,status:i.status,voteEnd:i.voteEnd,result:{$exists:false},__v:i.__v ?? {$exists:false}},
+    {$set:{status,result,...(result==='unconfirmed' && {closedAt:i.voteEnd})},$inc:{__v:1},
+      $push:{history:{title,status,at:i.voteEnd,description:yes+' confirmations, '+no+' absent, '+required+' needed.'}}},
+    {new:true}).lean<IssueLean>();
+  if (!updated) return findIssue(String(i._id));
+  await notifyIssue(updated,'',true,title);
+  return updated;
+}
+
+export async function closeExpiredVotes(){
+  const pending = Issue.find({category:{$ne:'notice'},status:{$in:['open','in_progress']},result:{$exists:false},
+    $or:[{voteEnd:{$lte:new Date()}},{voteEnd:{$exists:false}}]}).lean<IssueLean[]>().cursor();
+  for await (const issue of pending) await settle(issue);
+}
+
 export async function serializeIssues(issues: IssueLean[], viewer: Viewer) {
+  issues = await Promise.all(issues.map(settle));
   const { supported, followed } = await viewerFlags(viewer, issues);
   return issues.map(i => {
     const id = String(i._id);
     return {
       id,
-      code: i.code,
+      code: i.code, voting: voting(i,viewer),
       team: i.team ?? null,
       round: i.round ?? 0,
       myObservation: viewer.userId ? i.votes?.[observationKey(i, viewer.userId)] ?? null : null,
@@ -113,7 +171,7 @@ export async function findIssue(ref: string): Promise<IssueLean> {
     : { code: ref.toUpperCase() };
   const issue = await Issue.findOne(filter).lean<IssueLean>();
   if (!issue) throw new ApiError(404, "Issue not found");
-  return issue;
+  return settle(issue);
 }
 
 export interface ListQuery {
@@ -303,6 +361,7 @@ export async function createIssue(input: NewIssue): Promise<IssueLean> {
   validatePhoto(input.imageUrl);
   const at = input.createdAt ?? new Date();
   const doc = await Issue.create({
+    ...(input.category !== 'notice' && await startVote([input.longitude,input.latitude],input.reporterId,at)),
     code: await nextIssueCode(),
     title: input.title,
     description: input.description ?? "",
@@ -353,7 +412,7 @@ async function alertStaffAboutCritical(issue: IssueLean): Promise<void> {
   })));
 }
 
-async function notifyIssue(issue: IssueLean, actor: string, update: boolean) {
+async function notifyIssue(issue: IssueLean, actor: string, update: boolean, event?: string) {
   // Low-severity reports only appear on the map. Updates still reach followers.
   if (!update && issue.severity === "low") return;
   // High and critical reports reach residents twice as far away.
@@ -391,7 +450,7 @@ async function notifyIssue(issue: IssueLean, actor: string, update: boolean) {
     .map(([userId, reasons]) => ({
       userId, issueId: issue._id, category: issue.category,
       type: update ? "status_change" : "nearby_issue",
-      title: update ? issue.title + " · " + STATUS_LABELS[issue.status]
+      title: update ? issue.title + " · " + (event ?? STATUS_LABELS[issue.status])
         : "New " + (severityPrefix(issue) + CATEGORY_LABELS[issue.category]).toLowerCase() + " reported nearby",
       locationLabel: issue.address || issue.title,
       source: [...reasons].join(" · "),
@@ -401,7 +460,7 @@ async function notifyIssue(issue: IssueLean, actor: string, update: boolean) {
 }
 
 const STATUS_NOTES: Record<Status, string> = {
-  unconfirmed: "Awaiting resident verification",
+  unconfirmed: "Verification closed without sufficient confirmation",
   open: "Issue reopened for review",
   in_progress: "Assigned to a field team",
   repair_submitted: "Repair completed, awaiting resident confirmation",
@@ -420,6 +479,10 @@ export async function changeStatus(
 ) {
   validatePhoto(imageUrl);
   const issue = await findIssue(ref);
+  if (['resolved','unconfirmed'].includes(issue.status) && status !== issue.status)
+    throw new ApiError(409,'Reopen this incident with new evidence first.');
+  if (status === 'resolved' && issue.status !== status && !imageUrl && !note?.trim())
+    throw new ApiError(400,'Attach a repair photo or provide a resolution note.');
   const severityChanged = !!severity &&
     (severity !== issue.severity || issue.severitySource !== "officer");
   if (issue.status === status && !note && !team && !imageUrl && !severityChanged) {
@@ -434,10 +497,12 @@ export async function changeStatus(
     at: new Date(),
   };
   const updated = await Issue.findOneAndUpdate(
-    { _id: issue._id, status: issue.status },
+    { _id: issue._id, status: issue.status, round: issue.round ?? {$exists:false},result:issue.result ?? {$exists:false} },
     {
       $set: {
         status,
+        ...(['resolved','unconfirmed'].includes(status) && status !== issue.status && {closedAt:entry.at}),
+        ...(!['open','in_progress'].includes(status) && !issue.result && {result:'superseded'}),
         officerReviewedAt: new Date(),
         ...(team && { team }),
         ...(severityChanged && { severity, severitySource: "officer" }),
@@ -463,17 +528,62 @@ function observationKey(issue: IssueLean, userId: string) {
   return (isRepair(issue) ? "repair_" + (issue.round ?? 0) : "original") + "_" + userId;
 }
 
+export async function reopen(ref:string,userId:string,round:number,note:string,media?:string){
+  const i = await findIssue(ref);
+  const now = new Date();
+  if(i.category==='notice' || !['resolved','unconfirmed'].includes(i.status) || (i.round??0)!==round)
+    throw new ApiError(409,'Only a closed incident can be reopened. Refresh the report.');
+  if((i.reopens??0)>=3) throw new ApiError(409,'Reopening limit reached.');
+  if(reopenAt(i)>now) throw new ApiError(409,'The cooling period is still active.');
+  let hash:string|undefined;
+  if(media){
+    if(!/^\/uploads\/[a-zA-Z0-9-]+\.(jpg|webp|png|mp4)$/.test(media))
+      throw new ApiError(400,'Upload evidence first.');
+    const file=path.join(env.uploadDir,path.basename(media));
+    const stat=await fs.promises.stat(file).catch(()=>null);
+    if(!stat || stat.mtimeMs < +(i.closedAt ?? i.history.at(-1)?.at ?? i.updatedAt)
+      || i.imageUrl===media || i.history.some(h=>h.imageUrl===media))
+      throw new ApiError(400,'Attach a new photo or video.');
+    const digest=async (name:string)=> createHash('sha256').update(await fs.promises.readFile(name)).digest('hex');
+    hash=await digest(file);
+    if(i.archives?.some(a=>a.hash===hash))throw new ApiError(400,'Evidence already used.');
+    for(const url of [i.imageUrl,...i.history.map(h=>h.imageUrl)]){
+      if(url && hash===await digest(path.join(env.uploadDir,path.basename(url))).catch(()=>null))
+        throw new ApiError(400,'Evidence already used.');
+    }
+  }else if(userId===String(i.reporterId) || i.archives?.some(a=>a.actor===userId) || note.length<10){
+    throw new ApiError(400,'Supply fresh evidence or an independent report of at least 10 characters.');
+  }
+  const snapshot=await startVote(i.location.coordinates,String(i.reporterId),now);
+  const next=await Issue.findOneAndUpdate({_id:i._id,status:i.status,round:i.round??{$exists:false},
+    reopens:i.reopens??{$exists:false}},
+    {$set:{...snapshot,status:'open',votes:{}},$inc:{round:1,reopens:1,__v:1},
+     $unset:{closedAt:1,result:1,reviewFlaggedAt:1,officerReviewedAt:1},
+     $push:{archives:{actor:userId,round,votes:i.votes??{},result:i.result,hash,electorate:i.electorate,voteEnd:i.voteEnd},
+       history:{title:'Reopened',status:'open',at:now,imageUrl:media,
+         description:note||'New evidence submitted. Voting restarted.'}}},
+    {new:true}).lean<IssueLean>();
+  if(!next)throw new ApiError(409,'Incident changed. Refresh before reopening.');
+  await notifyIssue(next,userId,true,'Reopened');
+  return next;
+}
+
 export async function observe(ref: string, userId: string, answer: string, round: number) {
   const issue = await findIssue(ref);
   if (String(issue.reporterId) === userId) throw new ApiError(403, "Cannot verify your own report");
-  if (issue.category === "notice" || ["resolved", "disputed"].includes(issue.status)
+  if (issue.category === "notice" || ["resolved", "disputed","unconfirmed"].includes(issue.status)
       || round !== (issue.round ?? 0)) throw new ApiError(409, "Verification unavailable. Refresh the issue.");
+  if (!isRepair(issue)) {
+    if (issue.result || !issue.voteEnd || +issue.voteEnd <= Date.now()) throw new ApiError(409,'Voting has closed.');
+    if (!issue.electorate?.includes(userId)) throw new ApiError(403,'Only nearby residents in this round can vote.');
+  }
   const valid = isRepair(issue) ? ["fixed", "still_there"] : ["present", "absent"];
   if (answer !== "unsure" && !valid.includes(answer)) throw new ApiError(400, "Invalid answer for this phase");
   const dispute = answer === "still_there";
   const updated = await Issue.findOneAndUpdate(
-    { _id: issue._id, status: issue.status, round: issue.round ?? { $exists: false } },
+    { _id: issue._id, status: issue.status, round: issue.round ?? { $exists: false }, ...(!isRepair(issue) && {voteEnd:{$gt:new Date()},result:{$exists:false}}) },
     {
+      $inc: {__v:1},
       $set: { ["votes." + observationKey(issue, userId)]: answer, ...(dispute && { status: "disputed" }) },
       ...(dispute && { $push: { history: {
         title: "Disputed", description: "Resident says the issue remains. Review requested.",
@@ -490,7 +600,7 @@ export async function observe(ref: string, userId: string, answer: string, round
 /** Counts residents' answers on the original report (not on repairs). */
 function countVotes(issue: IssueLean, answer: "present" | "absent"): number {
   return Object.entries(issue.votes ?? {}).filter(([key, value]) =>
-    key.startsWith("original_") && value === answer).length;
+    key.startsWith("original_") && (!issue.electorate || issue.electorate.includes(key.slice(9))) && value === answer).length;
 }
 
 /**
@@ -509,9 +619,10 @@ export type Credibility =
 /** How far the report can be trusted, worked out from votes and officer actions. */
 export function credibilityOf(issue: IssueLean): Credibility {
   if (issue.status === "disputed") return "disputed";
+  if (issue.result === 'verified' && !issue.officerReviewedAt) return 'community_verified';
   if (issue.reviewFlaggedAt) return "needs_review";
   if (issue.officerReviewedAt || issue.severitySource === "officer") return "authority_verified";
-  if (countVotes(issue, "present") >= env.communityVerifiedThreshold) return "community_verified";
+
   return "unverified";
 }
 
@@ -524,7 +635,7 @@ async function flagForReview(issue: IssueLean, actorId: string): Promise<IssueLe
   const absent = countVotes(issue, "absent");
   if (isRepair(issue) || issue.reviewFlaggedAt || absent < env.absentReviewThreshold) return null;
   const flagged = await Issue.findOneAndUpdate(
-    { _id: issue._id, reviewFlaggedAt: { $exists: false } },
+    { _id: issue._id, status:issue.status, round:issue.round ?? 0, result:{$exists:false}, reviewFlaggedAt: { $exists: false } },
     {
       $set: { reviewFlaggedAt: new Date() },
       $push: { history: {

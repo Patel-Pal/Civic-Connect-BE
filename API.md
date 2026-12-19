@@ -26,7 +26,7 @@ the endpoint works without a token but fills in `isSaved` / `isSupported` when o
 | POST / DELETE | `/issues/:id/support` | yes | Support or withdraw support. Idempotent. Returns `{issue}`. |
 | POST / DELETE | `/issues/:id/follow` | yes | Follow or unfollow. Idempotent. Returns `{issue}`. |
 | PATCH | `/issues/:id/status` | officer, moderator | Body: `status`, `note?`, `team?`, `imageUrl?`, `severity?`. Adds a history entry and alerts followers and the reporter. |
-| POST | `/uploads` | yes | `multipart/form-data`, field `photo` (JPEG, PNG or WebP, 5 MB max). Returns `{imageUrl}`. |
+| POST | `/uploads` | yes | `multipart/form-data`, field `photo` (JPEG, PNG or WebP for reports, also MP4 for reopening, 5 MB max). Returns `{imageUrl}`. |
 
 Issue fields: `id, code, title, description, address, category, status, latitude, longitude,
 reportedAt, supporterCount, isSupported, isSaved, isMine, imageUrl, distanceMeters, history[]`.
@@ -41,17 +41,31 @@ Statuses: `open, in_progress, repair_submitted, resolved, disputed, unconfirmed`
 
 Authenticated `PUT /issues/:id/observation` takes `{"round":0,"answer":"present"}` and returns `{issue}`.
 Read the current `round` from the issue first. Open and in-progress issues accept `present`, `absent` or `unsure`.
-Repair submitted and unconfirmed issues accept `fixed`, `still_there` or `unsure`.
+Only repair-submitted issues accept `fixed`, `still_there` or `unsure`.
 Each answer replaces that resident's previous answer in the phase. Only original `present` answers count
 toward `confirmedCount`. The existing `supporterCount` remains separate. The viewer sees `myObservation`.
 Original `absent` answers count toward `absentCount`. When `absentCount` reaches `ABSENT_REVIEW_THRESHOLD`
 (default 3), the issue gets `needsReview: true` and a "Flagged for review" history entry, and every active
 officer and moderator receives one `review_needed` alert. The status does not change. The next officer
 status update (`PATCH /issues/:id/status`) clears the flag.
-Reporters cannot verify their own issues. Notices, resolved cases and disputes are closed to voting.
+Reporters cannot verify their own issues. Notices, resolved cases, unconfirmed cases and disputes are closed to voting.
+
+### Adaptive verification
+
+Each new incident or reopening snapshots active citizen accounts with a fixed proximity point in **Alert settings** within 500 m, excluding the original reporter. This checks a self-selected location, not live GPS. Notification preferences and saved subscription radii do not change eligibility. The snapshot stays fixed for 48 hours. Notices are exempt. For older open or in-progress issues without a snapshot, the first sweep uses the existing report date and currently available points. Old reports can therefore close immediately on deployment.
+
+The issue response includes `voting` with `activeUsers`, `percent`, `required`, `eligible`, `radiusMeters`, `endsAt`, `result`, `reopens`, `reopenLimit` and `reopenAt`. Voter identities stay private. Thresholds are 50% for 1–20, 40% for 21–50, 30% for 51–100, 20% for 101–500, and 10% above 500. Round up to a whole vote, with a minimum of one even for an empty electorate.
+
+At expiry, enough present votes produce `verified` without closing the repair ticket. If both present and absent votes meet the threshold, the result is `disputed`. Otherwise insufficient confirmations produce `unconfirmed`. A repair or closure by an officer can supersede ongoing voting. The API checks expiry on access and every minute.
+
+### Reopening
+
+Citizen-only `POST /issues/:id/reopen` accepts `round`, `note` and optional `imageUrl` from the upload endpoint. Submit new evidence (JPEG, PNG, WebP or MP4 up to 5 MB) or an independent report of at least 10 characters. The original reporter and prior reopeners must supply fresh media. After resolution or unconfirmed closure, wait `REOPEN_COOLDOWN_DAYS` (default 7). Each incident allows three reopenings, retains the same ID and history, archives the previous votes, and starts a new 48-hour round. Re-fetch on HTTP 409.
+
+To run the isolated cross-repository test, set `FRONTEND_DIR` to the Flutter folder containing pubspec.yaml and run `npm run test:flutter`.
 
 Entering repair submitted starts a new round. Stale rounds return 409. A `still_there` answer
-opens a dispute, adds history and triggers updates. Officers decide when to resolve a case.
+opens a dispute, adds history and triggers updates. Officers must supply a resolution note or photo when resolving a case.
 Use the status endpoint with an uploaded photo URL and team name for evidence.
 History entries include `team` and `imageUrl`. A new note or assignment can keep the same status.
 Search includes category labels. Use `sort=support` for descending supporter count.
@@ -74,7 +88,7 @@ and `credibility`. `GET /meta/categories` also lists the severities.
   severity level outweighs 30 supporters. An unverified critical ranks the same as high.
 - **`credibility`**, first match wins: `disputed` (status is disputed), `needs_review` (absent votes
   flagged it), `authority_verified` (an officer updated the case), `community_verified`
-  (`COMMUNITY_VERIFIED_THRESHOLD` present votes, default 3), otherwise `unverified`.
+  (adaptive round verified after 48 hours), otherwise `unverified`.
 
 ## Current user
 

@@ -123,7 +123,7 @@ async function main() {
       longitude: demo.lng,
       address: demo.address,
       reporterId: uid(demo.by),
-      createdAt: hoursAgo(demo.ageHours),
+      createdAt: hoursAgo(demo.steps.length ? Math.min(demo.ageHours, 47) : demo.ageHours),
       severity: demo.severity,
       dangerToLife: demo.danger,
     });
@@ -131,7 +131,7 @@ async function main() {
   }
 
   for (const { id, demo } of created) {
-    for (const status of demo.steps) await changeStatus(id, uid("officer"), status);
+    for (const status of demo.steps) await changeStatus(id, uid("officer"), status, status === "resolved" ? "Demo repair confirmed by the maintenance crew" : undefined);
     for (const key of supporterPool.slice(0, demo.supporters)) await setSupport(id, uid(key), true);
   }
 

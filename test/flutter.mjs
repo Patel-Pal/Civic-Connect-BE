@@ -17,12 +17,17 @@ try {
   });
   await mongoose.connect(process.env.MONGODB_URI);
   const { createApp } = await import("../dist/app.js");
+  const { Issue } = await import('../dist/models/Issue.js');
+  const past = new Date(Date.now() - 9 * 86400000);
+  await Issue.create({code:'CC-99001',title:'Closed test report',category:'other',status:'resolved',
+    location:{type:'Point',coordinates:[77,12]},reporterId:new mongoose.Types.ObjectId(),
+    closedAt:past, result:'superseded',history:[{title:'Resolved',status:'resolved',at:past}]});
   const app = createApp();
   server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   const url = "http://127.0.0.1:" + server.address().port + "/api";
   const child = spawn("flutter test --no-pub --dart-define=BASE_URL=" + url + " test/live_auth.dart -r expanded", {
-    cwd: "../frontend",
+    cwd: process.env.FRONTEND_DIR ?? "../frontend",
     shell: true, stdio: "inherit",
   });
   const [status] = await once(child, "exit");

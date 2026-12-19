@@ -57,8 +57,12 @@ uploadsRouter.post(
   async (req, res, next) => {
     try {
       if (!req.file) throw new ApiError(400, "Send one image in the photo field");
-      const ext = sniff(req.file.buffer);
-      if (!ext) throw new ApiError(400, "Only JPEG, PNG and WebP photos are allowed");
+      const bytes=req.file.buffer;
+      const mp4=bytes.length>24 && bytes.toString('ascii',4,8)==='ftyp'
+        && ['mp41','mp42','isom','iso2','avc1'].includes(bytes.toString('ascii',8,12))
+        && bytes.includes(Buffer.from('mdat'));
+      const ext = mp4 ? 'mp4' : sniff(bytes);
+      if (!ext) throw new ApiError(400, "Choose JPEG, PNG, WebP or MP4");
       const name = `${randomUUID()}.${ext}`;
       await fs.mkdir(env.uploadDir, { recursive: true });
       await fs.writeFile(path.join(env.uploadDir, name), req.file.buffer, { flag: "wx" });
