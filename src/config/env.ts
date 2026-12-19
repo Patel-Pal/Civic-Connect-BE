@@ -22,8 +22,7 @@ export const env = {
   uploadDir: path.resolve(process.env.UPLOAD_DIR ?? "uploads"),
   /** Public origin used in photo links. Defaults to the request host. */
   publicBaseUrl: process.env.PUBLIC_BASE_URL,
-  /** "Absent" votes that flag a reported issue for officer review. */
-  absentReviewThreshold: Math.max(1, Number(process.env.ABSENT_REVIEW_THRESHOLD) || 3),
+  votePercent: /^(?:[1-9]|[1-9][0-9]|100)$/.test(process.env.VOTE_PERCENT ?? '') ? Number(process.env.VOTE_PERCENT) : 50,
   /** "Present" votes that verify a reporter's critical severity without an officer. */
   criticalConfirmations: Math.max(1, Number(process.env.CRITICAL_CONFIRMATIONS) || 2),
 

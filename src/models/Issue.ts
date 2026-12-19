@@ -29,14 +29,15 @@ export interface IIssue {
   reporterId: Types.ObjectId;
   team?: string;
   archives?: {actor:string; votes:Record<string,string>; hash?:string; round:number; result?:string; electorate?:string[]; voteEnd?:Date}[];
+  votePercent?: number;
   electorate?: string[];
   voteEnd?: Date;
-  result?: 'verified' | 'unconfirmed' | 'disputed' | 'superseded';
+  result?: 'verified' | 'unconfirmed' | 'disputed' | 'manual_review' | 'resolution_review' | 'superseded';
   closedAt?: Date;
   reopens?: number;
   round?: number;
   votes?: Record<string, string>;
-  /** Set when enough residents report the issue is not there. Cleared by an officer update. */
+  /** Set for a split vote or a resolution review. Cleared by an officer update. */
   reviewFlaggedAt?: Date;
   severity: Severity;
   /** Who set the current severity. Officer-set severity counts as verified. */
@@ -86,6 +87,7 @@ const issueSchema = new Schema<IIssue>(
     reporterId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
     team: String,
     archives: {type:[Schema.Types.Mixed],default:undefined},
+    votePercent: Number,
     electorate: {type: [String], default: undefined},
     voteEnd: {type: Date, index: true},
     result: String, closedAt: Date,

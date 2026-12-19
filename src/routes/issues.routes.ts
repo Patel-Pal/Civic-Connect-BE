@@ -1,3 +1,4 @@
+import {community,dimensions,postEntry,rateImpact,react} from '../services/community.js';
 import { Router, type Request } from "express";
 import { rateLimit } from "express-rate-limit";
 import { body, matchedData, param, query } from "express-validator";
@@ -194,7 +195,7 @@ issuesRouter.patch(
 
 issuesRouter.put(
   "/:id/observation", requireAuth, issueRef,
-  body("answer").isString().isIn(["present", "absent", "fixed", "still_there", "unsure"]),
+  body("answer").isString().isIn(["present", "absent", "resolved", "unsure"]),
   body("round").isInt({ min: 0 }).toInt(),
   wrap(async req => {
     const { answer, round } = matchedData(req);
@@ -215,3 +216,25 @@ issuesRouter.post('/:id/reopen',requireAuth,requireRole('citizen'),issueRef,
     return {issue:await serializeIssue(issue,viewerOf(req))};
   }),
 );
+
+issuesRouter.get('/:id/community',requireAuth,issueRef,
+  query('page').optional().isInt({min:1,max:10000}).toInt(),
+  query('sort').optional().isIn(['newest','oldest']),
+  wrap(async req=>community(String(req.params.id),viewerOf(req),req.query.sort==='oldest',Number(req.query.page??1))));
+issuesRouter.put('/:id/impact',requireAuth,issueRef,
+  body('choices').isArray({min:1,max:4}),body('choices.*').isString().isIn(dimensions),
+  wrap(async req=>rateImpact(String(req.params.id),req.userId!,matchedData(req).choices)));
+for(const kind of ['comments','updates']){
+  issuesRouter.post('/:id/'+kind,requireAuth,issueRef,
+    body('text').optional().isString().trim().isLength({max:500}),photoField(),
+    wrap(async req=>{
+      const data=matchedData(req);
+      return postEntry(String(req.params.id),req.userId!,data.text??'',data.imageUrl,kind==='updates');
+    },201));
+}
+const commentId=param('commentId').isMongoId();
+for(const action of ['like','unlike','delete'] as const){
+  const path='/:id/comments/:commentId'+(action==='delete'?'':'/like');
+  issuesRouter[action==='like'?'put':'delete'](path,requireAuth,issueRef,commentId,
+    wrap(async req=>react(String(req.params.id),req.userId!,String(req.params.commentId),action)));
+}

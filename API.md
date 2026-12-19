@@ -40,23 +40,18 @@ Statuses: `open, in_progress, repair_submitted, resolved, disputed, unconfirmed`
 ## Resident verification and repair history
 
 Authenticated `PUT /issues/:id/observation` takes `{"round":0,"answer":"present"}` and returns `{issue}`.
-Read the current `round` from the issue first. Open and in-progress issues accept `present`, `absent` or `unsure`.
-Only repair-submitted issues accept `fixed`, `still_there` or `unsure`.
-Each answer replaces that resident's previous answer in the phase. Only original `present` answers count
-toward `confirmedCount`. The existing `supporterCount` remains separate. The viewer sees `myObservation`.
-Original `absent` answers count toward `absentCount`. When `absentCount` reaches `ABSENT_REVIEW_THRESHOLD`
-(default 3), the issue gets `needsReview: true` and a "Flagged for review" history entry, and every active
-officer and moderator receives one `review_needed` alert. The status does not change. The next officer
-status update (`PATCH /issues/:id/status`) clears the flag.
-Reporters cannot verify their own issues. Notices, resolved cases, unconfirmed cases and disputes are closed to voting.
+Use the current round. Stale rounds return 409. Each active citizen with a saved Alert settings point within 500 m at round start, excluding the reporter, gets one editable ballot. The threshold is VOTE_PERCENT (default 50%) of that snapshot, rounded up with a minimum of one. For 60 eligible citizens this requires 30 votes.
 
-### Adaptive verification
+After 48 hours the periodic job or next read evaluates each choice. present (I can confirm) yields verified, absent (Incorrect report) yields disputed, and resolved (Already resolved) yields resolution_review. unsure (Unable to verify) is neutral. Multiple qualifying choices yield manual_review. None yields unconfirmed. Both review results flag the case for staff and leave the ticket open. The voting object includes eligibility, counts, threshold and deadline.
 
-Each new incident or reopening snapshots active citizen accounts with a fixed proximity point in **Alert settings** within 500 m, excluding the original reporter. This checks a self-selected location, not live GPS. Notification preferences and saved subscription radii do not change eligibility. The snapshot stays fixed for 48 hours. Notices are exempt. For older open or in-progress issues without a snapshot, the first sweep uses the existing report date and currently available points. Old reports can therefore close immediately on deployment.
+### Community participation
 
-The issue response includes `voting` with `activeUsers`, `percent`, `required`, `eligible`, `radiusMeters`, `endsAt`, `result`, `reopens`, `reopenLimit` and `reopenAt`. Voter identities stay private. Thresholds are 50% for 1–20, 40% for 21–50, 30% for 51–100, 20% for 101–500, and 10% above 500. Round up to a whole vote, with a minimum of one even for an empty electorate.
+All routes require authentication. Engagement leaves verification and severity unchanged.
 
-At expiry, enough present votes produce `verified` without closing the repair ticket. If both present and absent votes meet the threshold, the result is `disputed`. Otherwise insufficient confirmations produce `unconfirmed`. A repair or closure by an officer can supersede ongoing voting. The API checks expiry on access and every minute.
+- GET /issues/:id/community?sort=newest&page=1 returns 25 comments per page, totals and impact results. Use oldest to reverse the order.
+- PUT /issues/:id/impact replaces your response with a choices array drawn from life, movement, severity and people. Percentages use all respondents as the denominator.
+- POST /issues/:id/comments or /issues/:id/updates takes text (up to 500 characters), an uploaded imageUrl or both. Updates appear in history.
+- PUT or DELETE /issues/:id/comments/:commentId/like adds or removes your like. DELETE /issues/:id/comments/:commentId removes your own comment.
 
 ### Reopening
 
@@ -64,8 +59,7 @@ Citizen-only `POST /issues/:id/reopen` accepts `round`, `note` and optional `ima
 
 To run the isolated cross-repository test, set `FRONTEND_DIR` to the Flutter folder containing pubspec.yaml and run `npm run test:flutter`.
 
-Entering repair submitted starts a new round. Stale rounds return 409. A `still_there` answer
-opens a dispute, adds history and triggers updates. Officers must supply a resolution note or photo when resolving a case.
+Officer repair submission or closure supersedes voting. Officers must supply a resolution note or photo when resolving a case.
 Use the status endpoint with an uploaded photo URL and team name for evidence.
 History entries include `team` and `imageUrl`. A new note or assignment can keep the same status.
 Search includes category labels. Use `sort=support` for descending supporter count.
@@ -86,9 +80,8 @@ and `credibility`. `GET /meta/categories` also lists the severities.
   sends one `critical_issue` alert to each active officer and moderator.
 - **Sorting:** `sort=relevant` scores `severity rank x 3000 + supporters x 100 - distance / 50`, so one
   severity level outweighs 30 supporters. An unverified critical ranks the same as high.
-- **`credibility`**, first match wins: `disputed` (status is disputed), `needs_review` (absent votes
-  flagged it), `authority_verified` (an officer updated the case), `community_verified`
-  (adaptive round verified after 48 hours), otherwise `unverified`.
+- **`credibility`**, first match wins: `disputed` (status is disputed), `needs_review` (flagged for staff review), `authority_verified` (an officer updated the case), `community_verified`
+  (voting round verified after 48 hours), otherwise `unverified`.
 
 ## Current user
 

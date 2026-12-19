@@ -23,7 +23,7 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
   Object.assign(process.env, {
     MONGODB_URI: db.getUri(),
     JWT_SECRET: randomBytes(32).toString("hex"),
-    NODE_ENV: "test",
+    NODE_ENV: "test", VOTE_PERCENT:"50",
     UPLOAD_DIR: uploadDir,
   });
   t.after(async () => {
@@ -238,7 +238,7 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     assert.equal((await call("GET", "/api/alert-places", { token: asha })).places.length, 2);
   });
 
-  await t.test("pin alerts, verification, evidence, dispute and resubmission", async () => {
+  await t.test("pin alerts, verification, evidence and repair submission", async () => {
     const settings = "/api/users/me/alert-settings";
     const prefs = { latitude: 21.19, longitude: 72.8, radiusMeters: 250, digest: true };
     await call("PATCH", settings, { token: ravi, body: { latitude: 10 }, status: 400 });
@@ -268,68 +268,77 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     assert.equal(first.history[0].imageUrl, imageUrl);
     assert.equal((await alerts()).length, 2);
     await call("PATCH", settings, { token: ravi, body: { updates: false } });
-    assert.equal((await vote("fixed", 1)).myObservation, "fixed");
-    assert.equal((await vote("still_there", 1)).status, "disputed");
-    await vote("fixed", 1, 409);
-    assert.equal((await repair()).round, 2);
-    await vote("fixed", 1, 409);
+    await vote('present',1,409);
+    await vote('fixed',1,400);
     assert.equal((await alerts()).length, 2);
     assert.equal((await call("PATCH", settings, { token: ravi, body: { clearLocation: true } })).latitude, null);
     const results = await call("GET", "/api/issues?q=pothole&sort=support");
     assert.ok(results.issues.some(i => i.id === report.id));
   });
 
-  await t.test("absent votes flag a report for officer review once", async () => {
-    for(const name of ['resident1','resident2','resident3','resident4']){
-      await call('PATCH','/api/users/me/alert-settings',{token:await login(name),body:{latitude:23.03,longitude:72.55,near:false}});
+  await t.test('four choices, neutral answers, deduplication and officer review',async()=>{
+    const {decision,closeExpiredVotes}=await import('../dist/services/issue.service.js');
+    const decide=(present,absent,resolved,unsure)=>decision({present,absent,resolved,unsure},30);
+    assert.equal(decide(2,32,15,7),'disputed');
+    assert.equal(decide(0,0,0,60),'unconfirmed');
+    assert.equal(decide(30,0,30,0),'manual_review');
+    assert.equal(decide(0,0,30,0),'resolution_review');
+    await call('PATCH','/api/users/me/alert-settings',{token:ravi,body:{latitude:23.03,longitude:72.55}});
+    for (const [answer,result] of [['resolved','resolution_review'],['absent','disputed'],['unsure','unconfirmed']]){
+      const report=await call('POST','/api/issues',{token:asha,status:201,body:{title:'Bench check',category:'other',latitude:23.03,longitude:72.55}});
+      const url='/api/issues/'+report.id;
+      const cast=async answer=>(await call('PUT',url+'/observation',{token:ravi,body:{answer,round:0}})).issue;
+      await cast('present');
+      await cast(answer);
+      const current=await cast(answer);
+      assert.equal(current.voting.total,1);
+      assert.equal(current.voting.counts[answer],1);
+      assert.equal(current.voting.counts.present,0);
+      assert.equal(current.voting.result,null);
+      await mongoose.connection.collection('issues').updateOne({code:report.code},{$set:{voteEnd:new Date(Date.now()-500)}});
+      await closeExpiredVotes();
+      const final=(await call('GET',url)).issue;
+      assert.equal(final.voting.result,result);
+      if(answer==='resolved'){
+        assert.equal(final.needsReview,true);
+        assert.equal(final.status,'open');
+        assert.ok((await call('GET','/api/alerts',{token:officer})).alerts.some(a=>a.issueId===report.id && a.type==='review_needed'));
+      }
     }
-    const report = await call("POST", "/api/issues", {
-      token: asha, status: 201,
-      body: { title: "Broken bench", category: "other", latitude: 23.03, longitude: 72.55, locationLabel: "Park gate" },
-    });
-    const url = "/api/issues/" + report.id;
-    assert.equal(report.absentCount, 0);
-    assert.equal(report.needsReview, false);
-    const residents = await Promise.all(["resident1", "resident2", "resident3", "resident4"].map(login));
-    const vote = async (token, answer) =>
-      (await call("PUT", url + "/observation", { token, body: { answer, round: 0 } })).issue;
-    const reviewAlerts = async token =>
-      (await call("GET", "/api/alerts", { token })).alerts.filter(a => a.issueId === report.id && a.type === "review_needed");
-    const moderator = await login("moderator");
+  });
 
-    await vote(residents[0], "absent");
-    const second = await vote(residents[1], "absent");
-    assert.equal(second.absentCount, 2);
-    assert.equal(second.needsReview, false, "below the threshold of 3");
-    assert.equal((await reviewAlerts(officer)).length, 0);
-
-    const third = await vote(residents[2], "absent");
-    assert.equal(third.needsReview, true);
-    assert.equal(third.status, "open", "status is not changed by the flag");
-    assert.equal(third.history[0].title, "Flagged for review");
-    assert.match(third.history[0].description, /^3 residents say/);
-    const [officerAlert] = await reviewAlerts(officer);
-    assert.equal(officerAlert.source, "Needs review");
-    assert.match(officerAlert.title, new RegExp(`^Check ${report.code}: 3 residents`));
-    assert.equal((await reviewAlerts(moderator)).length, 1);
-    assert.equal((await reviewAlerts(asha)).length, 0, "residents are not sent review alerts");
-
-    const fourth = await vote(residents[3], "absent");
-    assert.equal(fourth.absentCount, 4);
-    assert.equal(fourth.history.filter(h => h.title === "Flagged for review").length, 1);
-    assert.equal((await reviewAlerts(officer)).length, 1, "officers are alerted once");
-
-    const changed = await vote(residents[0], "present");
-    assert.equal(changed.absentCount, 3);
-    assert.equal(changed.confirmedCount, 1);
-
-    const reviewed = (await call("PATCH", url + "/status", {
-      token: officer, body: { status: "in_progress", note: "Checked on site, bench is broken" },
-    })).issue;
-    assert.equal(reviewed.needsReview, false, "an officer update clears the flag");
-    const detail = (await call("GET", url)).issue;
-    assert.equal(detail.needsReview, false);
-    assert.equal(detail.absentCount, 3);
+  await t.test('comments, reactions, photo updates and impact never vote or change severity',async()=>{
+    const item=await call('POST','/api/issues',{token:asha,status:201,body:{title:'Comment test',category:'other',latitude:23,longitude:72}});
+    const url='/api/issues/'+item.id;
+    const get=()=>call('GET',url+'/community',{token:ravi});
+    await call('GET',url+'/community',{status:401});
+    await call('POST',url+'/comments',{token:ravi,body:{text:'  '},status:400});
+    const form=new FormData();
+    form.append('photo',new Blob([PNG],{type:'image/png'}),'proof.png');
+    const {imageUrl}=await call('POST','/api/uploads',{token:ravi,raw:form,status:201});
+    const {id}=await call('POST',url+'/comments',{token:asha,body:{text:'Still here',imageUrl},status:201});
+    await call('POST',url+'/updates',{token:ravi,body:{text:'New evidence',imageUrl},status:201});
+    const comment=url+'/comments/'+id;
+    for(let n=0;n<2;n++)await call('PUT',comment+'/like',{token:ravi,body:{}});
+    await call('DELETE',comment,{token:ravi,status:404});
+    await call('PUT',url+'/impact',{token:ravi,body:{choices:['unknown']},status:400});
+    for(const [token,choices] of [[asha,['life']],[ravi,['people']],[ravi,['life','movement','life']]]){
+      await call('PUT',url+'/impact',{token,body:{choices}});
+    }
+    const data=await get();
+    assert.equal(data.comments[0].likes,1);
+    assert.equal(data.comments[0].imageUrl,imageUrl);
+    assert.deepEqual(data.impact.percentages,{life:100,movement:50,severity:0,people:0});
+    const updated=(await call('GET',url)).issue;
+    assert.equal(updated.history[0].title,'Resident update');
+    assert.equal(updated.history[0].imageUrl,imageUrl);
+    assert.equal(updated.voting.total,0);
+    assert.equal(updated.severity,item.severity);
+    assert.equal(updated.status,item.status);
+    await call('DELETE',comment+'/like',{token:ravi});
+    assert.equal((await get()).comments[0].likes,0);
+    await call('DELETE',comment,{token:asha});
+    assert.equal((await get()).total,0);
   });
 
   await t.test("severity: defaults, danger flag, alerts, verification, filter and officer override", async () => {
@@ -419,10 +428,10 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     assert.deepEqual(meta.severities.map(s => s.key), ["low", "moderate", "high", "critical"]);
   });
 
-  await t.test('adaptive thresholds, geographic limits, expiry and evidence-based reopening', async () => {
+  await t.test('configurable threshold, geographic limits, expiry and evidence-based reopening', async () => {
     const {threshold,closeExpiredVotes}=await import('../dist/services/issue.service.js');
     assert.deepEqual([0,1,20,21,50,51,60,100,101,500,501].map(n=>threshold(n).required),
-      [1,1,10,9,20,16,18,30,21,100,51]);
+      [1,1,10,11,25,26,30,50,51,250,251]);
     const points='/api/users/me/alert-settings';
     const meera=await login('meera');
     for(const [token,lat] of [[ravi,18.001],[meera,18.004],[asha,18.002]]){
@@ -445,7 +454,7 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     await vote(ravi,'present');
     await vote(meera,'absent');
     await expire(key);
-    assert.equal((await call('GET',url)).issue.status,'disputed');
+    assert.equal((await call('GET',url)).issue.voting.result,'manual_review');
     await vote(ravi,'present',409);
     const cold=await create();
     const ref='/api/issues/'+cold.id;
@@ -493,7 +502,7 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     assert.equal((await call('GET',ref)).issue.voting.reopens,3);
   });
 
-  await t.test('60 nearby residents verify at exactly 18 confirmations', async () => {
+  await t.test('60 nearby residents verify at exactly 30 confirmations', async () => {
     const people = Array.from({length:60},(_,i)=>({
       _id:new mongoose.Types.ObjectId(),role:'citizen',status:'active',email:'radius'+i+'@example.org'
     }));
@@ -506,8 +515,8 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     const item=await call('POST','/api/issues',{token:asha,status:201,
       body:{title:'Exact threshold',category:'other',latitude:15,longitude:76}});
     assert.equal(item.voting.activeUsers,60);
-    assert.equal(item.voting.required,18);
-    for(const person of people.slice(0,18))await observe(item.id,String(person._id),'present',0);
+    assert.equal(item.voting.required,30);
+    for(const person of people.slice(0,30))await observe(item.id,String(person._id),'present',0);
     const path='/api/issues/'+item.id;
     assert.equal((await call('GET',path)).issue.voting.result,null);
     await db.collection('issues').updateOne({code:item.code},{$set:{voteEnd:new Date(Date.now()-10)}});
