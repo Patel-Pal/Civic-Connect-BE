@@ -1,0 +1,248 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+const run = promisify(execFile);
+import { randomBytes } from "node:crypto";
+import { MongoMemoryServer } from "mongodb-memory-server-core";
+import mongoose from "mongoose";
+import os from "node:os";
+import path from "node:path";
+import fs from "node:fs";
+
+const PASSWORD = "Demo@1234";
+// 1x1 PNG
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+test("issues, support, follow, alerts, places and uploads against seeded demo data", async t => {
+  const db = await MongoMemoryServer.create({ binary: { version: "8.0.12" } });
+  const uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-uploads-"));
+  Object.assign(process.env, {
+    MONGODB_URI: db.getUri(),
+    JWT_SECRET: randomBytes(32).toString("hex"),
+    NODE_ENV: "test",
+    UPLOAD_DIR: uploadDir,
+  });
+  t.after(async () => {
+    await mongoose.disconnect();
+    await db.stop();
+    fs.rmSync(uploadDir, { recursive: true, force: true });
+  });
+
+  // Dummy data comes from the real seed script.
+  const { stdout: out } = await run(process.execPath, ["dist/scripts/seed.js"], { env: process.env });
+  assert.match(out, /Seeded 11 users, 14 issues/);
+  // Running it twice must not duplicate anything.
+  await run(process.execPath, ["dist/scripts/seed.js"], { env: process.env });
+
+  await mongoose.connect(process.env.MONGODB_URI);
+  const { createApp } = await import("../dist/app.js");
+  const server = createApp().listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await new Promise(resolve => server.once("listening", resolve));
+  const origin = "http://127.0.0.1:" + server.address().port;
+
+  async function call(method, url, { body, token, status = 200, raw } = {}) {
+    const headers = { ...(token && { authorization: "Bearer " + token }) };
+    if (body && !raw) headers["content-type"] = "application/json";
+    const response = await fetch(origin + url, {
+      method,
+      headers,
+      body: raw ?? (body && JSON.stringify(body)),
+    });
+    const json = await response.json().catch(() => ({}));
+    assert.equal(response.status, status, `${method} ${url} -> ${response.status} ${json.error ?? ""}`);
+    return json.data;
+  }
+  const login = async who =>
+    (await call("POST", "/api/auth/login", { body: { email: `${who}@civicconnect.demo`, password: PASSWORD } })).token;
+
+  const asha = await login("asha");
+  const ravi = await login("ravi");
+  const officer = await login("officer");
+
+  const ahmedabad = "lat=23.0225&lng=72.5714";
+
+  await t.test("lists nearby issues sorted by distance without auth", async () => {
+    const data = await call("GET", `/api/issues?${ahmedabad}`);
+    assert.equal(data.total, 9);
+    assert.ok(data.issues.every(i => i.address.includes("Ahmedabad")));
+    const distances = data.issues.map(i => i.distanceMeters);
+    assert.deepEqual(distances, [...distances].sort((a, b) => a - b));
+    assert.ok(data.issues.every(i => i.isSaved === false && i.isSupported === false));
+    const surat = await call("GET", "/api/issues?lat=21.1986&lng=72.7906");
+    assert.equal(surat.total, 5);
+  });
+
+  await t.test("filters, search, sort and paging", async () => {
+    const potholes = await call("GET", `/api/issues?${ahmedabad}&category=potholes`);
+    assert.deepEqual(potholes.issues.map(i => i.category), ["pothole", "pothole"]);
+    const camel = await call("GET", `/api/issues?${ahmedabad}&category=waterLeakage`);
+    assert.equal(camel.total, 1);
+    const open = await call("GET", `/api/issues?${ahmedabad}&status=open&since=24h`);
+    assert.ok(open.issues.every(i => i.status === "open"));
+    const near = await call("GET", `/api/issues?${ahmedabad}&radius=3000`);
+    assert.ok(near.issues.every(i => i.distanceMeters <= 3000) && near.total < 9);
+    const search = await call("GET", `/api/issues?${ahmedabad}&q=law%20garden`);
+    assert.equal(search.total, 1);
+    const relevant = await call("GET", `/api/issues?${ahmedabad}&sort=relevant`);
+    const score = i => i.supporterCount * 100 - i.distanceMeters / 50;
+    assert.equal(relevant.issues[0].title, "Overflowing garbage bin near crossroads");
+    const scores = relevant.issues.map(score);
+    assert.deepEqual(scores, [...scores].sort((a, b) => b - a));
+    const newest = await call("GET", `/api/issues?${ahmedabad}&sort=newest&limit=2&page=2`);
+    assert.equal(newest.issues.length, 2);
+    assert.equal(newest.hasMore, true);
+    await call("GET", "/api/issues?lat=23", { status: 400 });
+    await call("GET", "/api/issues?category=banana", { status: 400 });
+  });
+
+  await t.test("detail returns history and per-user flags", async () => {
+    const list = await call("GET", `/api/issues?${ahmedabad}&q=garbage%20bin`, { token: asha });
+    const issue = list.issues[0];
+    assert.equal(issue.isSaved, true);
+    assert.equal(issue.status, "in_progress");
+    const detail = (await call("GET", `/api/issues/${issue.code}`, { token: asha })).issue;
+    assert.equal(detail.id, issue.id);
+    assert.deepEqual(detail.history.map(h => h.title), ["In Progress", "Reported"]);
+    assert.equal(detail.history[0].isCurrent, true);
+    await call("GET", "/api/issues/000000000000000000000000", { status: 404 });
+    await call("GET", "/api/issues/not-an-id", { status: 400 });
+  });
+
+  await t.test("support and follow are idempotent and need auth", async () => {
+    const { issues } = await call("GET", `/api/issues?${ahmedabad}&q=transformer`);
+    const { id, supporterCount } = issues[0];
+    await call("POST", `/api/issues/${id}/support`, { status: 401 });
+    let { issue } = await call("POST", `/api/issues/${id}/support`, { token: ravi });
+    const base = issue.isSupported ? supporterCount : supporterCount + 1;
+    assert.equal(issue.supporterCount, base);
+    ({ issue } = await call("POST", `/api/issues/${id}/support`, { token: ravi }));
+    assert.equal(issue.supporterCount, base, "second support must not double count");
+    ({ issue } = await call("DELETE", `/api/issues/${id}/support`, { token: ravi }));
+    assert.equal(issue.supporterCount, base - 1);
+    assert.equal(issue.isSupported, false);
+    ({ issue } = await call("DELETE", `/api/issues/${id}/support`, { token: ravi }));
+    assert.equal(issue.supporterCount, base - 1);
+
+    ({ issue } = await call("POST", `/api/issues/${id}/follow`, { token: ravi }));
+    assert.equal(issue.isSaved, true);
+    await call("POST", `/api/issues/${id}/follow`, { token: ravi });
+    const followed = await call("GET", `/api/users/me/followed-issues?${ahmedabad}`, { token: ravi });
+    assert.ok(followed.issues.some(i => i.id === id));
+    assert.ok(followed.issues.every(i => typeof i.distanceMeters === "number"));
+    await call("DELETE", `/api/issues/${id}/follow`, { token: ravi });
+    const after = await call("GET", "/api/users/me/followed-issues", { token: ravi });
+    assert.ok(!after.issues.some(i => i.id === id));
+  });
+
+  await t.test("uploads a photo, reports an issue and alerts saved places", async () => {
+    const before = await call("GET", "/api/alerts/unread-count", { token: asha });
+
+    const form = new FormData();
+    form.append("photo", new Blob([PNG], { type: "image/png" }), "pothole.png");
+    const uploaded = await call("POST", "/api/uploads", { token: ravi, raw: form, status: 201 });
+    assert.match(uploaded.imageUrl, /\/uploads\/[\w-]+\.png$/);
+    const image = await fetch(uploaded.imageUrl);
+    assert.equal(image.status, 200);
+    assert.equal(image.headers.get("x-content-type-options"), "nosniff");
+
+    const fake = new FormData();
+    fake.append("photo", new Blob(["<script>alert(1)</script>"], { type: "image/png" }), "x.png");
+    await call("POST", "/api/uploads", { token: ravi, raw: fake, status: 400 });
+    await call("POST", "/api/uploads", { raw: form, status: 401 });
+
+    const payload = {
+      category: "waterLeakage",
+      title: "Burst pipe outside the lake gate",
+      description: "Water is flowing across the walkway",
+      latitude: 23.0388,
+      longitude: 72.5295,
+      locationLabel: "Vastrapur Lake gate 2",
+      imageUrl: uploaded.imageUrl,
+    };
+    await call("POST", "/api/issues", { body: payload, status: 401 });
+    await call("POST", "/api/issues", { token: ravi, body: { ...payload, category: "?" }, status: 400 });
+    await call("POST", "/api/issues", { token: ravi, body: { ...payload, imageUrl: "https://evil.example/x.png" }, status: 400 });
+    await call("POST", "/api/issues", { token: ravi, body: { ...payload, latitude: 120 }, status: 400 });
+    const created = await call("POST", "/api/issues", { token: ravi, body: payload, status: 201 });
+    assert.match(created.code, /^CC-\d+$/);
+    assert.equal(created.category, "water_leakage");
+    assert.equal(created.status, "open");
+    assert.equal(created.imageUrl, uploaded.imageUrl);
+    assert.equal(created.isMine, true);
+
+    const mine = await call("GET", "/api/users/me/issues", { token: ravi });
+    assert.equal(mine.issues[0].id, created.id);
+
+    // Asha's Home place (500 m around Vastrapur Lake) covers the new issue.
+    const alerts = await call("GET", "/api/alerts?unreadOnly=true", { token: asha });
+    assert.equal(alerts.unreadCount, before.unreadCount + 1);
+    const hit = alerts.alerts.find(a => a.issueId === created.id);
+    assert.ok(hit, "asha should be alerted");
+    assert.equal(hit.title, "New water leakage reported nearby");
+    assert.equal(hit.source, "Saved place \u00B7 Home");
+    const reporter = await call("GET", "/api/alerts", { token: ravi });
+    assert.ok(!reporter.alerts.some(a => a.issueId === created.id), "reporter is not alerted about own report");
+  });
+
+  await t.test("officers change status and followers are alerted", async () => {
+    const { issues } = await call("GET", `/api/issues?${ahmedabad}&q=law%20garden`);
+    const issue = issues[0];
+    await call("PATCH", `/api/issues/${issue.id}/status`, { token: ravi, body: { status: "resolved" }, status: 403 });
+    await call("PATCH", `/api/issues/${issue.id}/status`, { token: officer, body: { status: "nope" }, status: 400 });
+    await call("POST", `/api/issues/${issue.id}/follow`, { token: ravi });
+    const updated = (await call("PATCH", `/api/issues/${issue.id}/status`, {
+      token: officer,
+      body: { status: "in_progress", note: "Crew scheduled for tomorrow" },
+    })).issue;
+    assert.equal(updated.status, "in_progress");
+    assert.equal(updated.history[0].description, "Crew scheduled for tomorrow");
+    await call("PATCH", `/api/issues/${issue.id}/status`, { token: officer, body: { status: "in_progress" }, status: 409 });
+    const alerts = await call("GET", "/api/alerts", { token: ravi });
+    assert.ok(alerts.alerts.some(a => a.issueId === issue.id && a.type === "status_change" && a.source === "Following"));
+  });
+
+  await t.test("alert read state", async () => {
+    const list = await call("GET", "/api/alerts", { token: asha });
+    assert.ok(list.unreadCount > 0);
+    await call("PATCH", `/api/alerts/${list.alerts[0].id}/read`, { token: asha });
+    assert.equal((await call("GET", "/api/alerts/unread-count", { token: asha })).unreadCount, list.unreadCount - 1);
+    await call("PATCH", `/api/alerts/${list.alerts[0].id}/read`, { token: ravi, status: 404 });
+    await call("POST", "/api/alerts/read-all", { token: asha });
+    assert.equal((await call("GET", "/api/alerts/unread-count", { token: asha })).unreadCount, 0);
+    assert.equal((await call("GET", "/api/alerts?unreadOnly=true", { token: asha })).alerts.length, 0);
+    await call("GET", "/api/alerts", { status: 401 });
+  });
+
+  await t.test("alert places CRUD and ownership", async () => {
+    const { places } = await call("GET", "/api/alert-places", { token: asha });
+    assert.deepEqual(places.map(p => p.label), ["Home", "Work"]);
+    const place = { label: "College", areaSubtitle: "Satellite", latitude: 23.0262, longitude: 72.5177, radiusMeters: 700 };
+    const created = await call("POST", "/api/alert-places", { token: asha, body: place, status: 201 });
+    assert.equal(created.radiusMeters, 700);
+    await call("POST", "/api/alert-places", { token: asha, body: { ...place, radiusMeters: 99999 }, status: 400 });
+    await call("POST", "/api/alert-places", { token: asha, body: { ...place, label: "" }, status: 400 });
+    const patched = await call("PATCH", `/api/alert-places/${created.id}`, { token: asha, body: { radiusMeters: 900 } });
+    assert.equal(patched.radiusMeters, 900);
+    await call("PATCH", `/api/alert-places/${created.id}`, { token: ravi, body: { radiusMeters: 100 }, status: 404 });
+    await call("DELETE", `/api/alert-places/${created.id}`, { token: ravi, status: 404 });
+    await call("DELETE", `/api/alert-places/${created.id}`, { token: asha });
+    assert.equal((await call("GET", "/api/alert-places", { token: asha })).places.length, 2);
+  });
+
+  await t.test("profile, password change and metadata", async () => {
+    const meta = await call("GET", "/api/meta/categories");
+    assert.ok(meta.categories.some(c => c.key === "water_leakage"));
+    const { user } = await call("PATCH", "/api/users/me", { token: ravi, body: { name: "Ravi S. Shah", phone: "+91 98765 43210" } });
+    assert.equal(user.name, "Ravi S. Shah");
+    await call("PATCH", "/api/users/me", { token: ravi, body: { name: "R" }, status: 400 });
+    await call("POST", "/api/auth/change-password", { token: ravi, body: { currentPassword: "Wrong!123", newPassword: "Newer@1234" }, status: 400 });
+    await call("POST", "/api/auth/change-password", { token: ravi, body: { currentPassword: PASSWORD, newPassword: "Newer@1234" } });
+    await call("GET", "/api/auth/me", { token: ravi, status: 401 });
+    await call("POST", "/api/auth/login", { body: { email: "ravi@civicconnect.demo", password: "Newer@1234" } });
+  });
+});
