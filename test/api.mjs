@@ -276,6 +276,56 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     assert.ok(results.issues.some(i => i.id === report.id));
   });
 
+  await t.test("absent votes flag a report for officer review once", async () => {
+    const report = await call("POST", "/api/issues", {
+      token: asha, status: 201,
+      body: { title: "Broken bench", category: "other", latitude: 23.03, longitude: 72.55, locationLabel: "Park gate" },
+    });
+    const url = "/api/issues/" + report.id;
+    assert.equal(report.absentCount, 0);
+    assert.equal(report.needsReview, false);
+    const residents = await Promise.all(["resident1", "resident2", "resident3", "resident4"].map(login));
+    const vote = async (token, answer) =>
+      (await call("PUT", url + "/observation", { token, body: { answer, round: 0 } })).issue;
+    const reviewAlerts = async token =>
+      (await call("GET", "/api/alerts", { token })).alerts.filter(a => a.issueId === report.id && a.type === "review_needed");
+    const moderator = await login("moderator");
+
+    await vote(residents[0], "absent");
+    const second = await vote(residents[1], "absent");
+    assert.equal(second.absentCount, 2);
+    assert.equal(second.needsReview, false, "below the threshold of 3");
+    assert.equal((await reviewAlerts(officer)).length, 0);
+
+    const third = await vote(residents[2], "absent");
+    assert.equal(third.needsReview, true);
+    assert.equal(third.status, "open", "status is not changed by the flag");
+    assert.equal(third.history[0].title, "Flagged for review");
+    assert.match(third.history[0].description, /^3 residents say/);
+    const [officerAlert] = await reviewAlerts(officer);
+    assert.equal(officerAlert.source, "Needs review");
+    assert.match(officerAlert.title, new RegExp(`^Check ${report.code}: 3 residents`));
+    assert.equal((await reviewAlerts(moderator)).length, 1);
+    assert.equal((await reviewAlerts(asha)).length, 0, "residents are not sent review alerts");
+
+    const fourth = await vote(residents[3], "absent");
+    assert.equal(fourth.absentCount, 4);
+    assert.equal(fourth.history.filter(h => h.title === "Flagged for review").length, 1);
+    assert.equal((await reviewAlerts(officer)).length, 1, "officers are alerted once");
+
+    const changed = await vote(residents[0], "present");
+    assert.equal(changed.absentCount, 3);
+    assert.equal(changed.confirmedCount, 1);
+
+    const reviewed = (await call("PATCH", url + "/status", {
+      token: officer, body: { status: "in_progress", note: "Checked on site, bench is broken" },
+    })).issue;
+    assert.equal(reviewed.needsReview, false, "an officer update clears the flag");
+    const detail = (await call("GET", url)).issue;
+    assert.equal(detail.needsReview, false);
+    assert.equal(detail.absentCount, 3);
+  });
+
   await t.test("profile, password change and metadata", async () => {
     const meta = await call("GET", "/api/meta/categories");
     assert.ok(meta.categories.some(c => c.key === "water_leakage"));

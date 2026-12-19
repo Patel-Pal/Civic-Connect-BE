@@ -23,6 +23,8 @@ export interface IIssue {
   team?: string;
   round?: number;
   votes?: Record<string, string>;
+  /** Set when enough residents report the issue is not there. Cleared by an officer update. */
+  reviewFlaggedAt?: Date;
   supporterCount: number;
   history: IHistoryEntry[];
   createdAt: Date;
@@ -66,6 +68,7 @@ const issueSchema = new Schema<IIssue>(
     team: String,
     round: { type: Number, default: 0 },
     votes: { type: Schema.Types.Mixed, default: {} },
+    reviewFlaggedAt: Date,
     supporterCount: { type: Number, default: 0, min: 0 },
     history: { type: [historySchema], default: [] },
   },

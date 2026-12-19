@@ -7,6 +7,7 @@ import { Alert } from "../models/Alert.js";
 import { AlertPlace, MAX_RADIUS_METERS } from "../models/AlertPlace.js";
 import { Issue, nextIssueCode, type IIssue } from "../models/Issue.js";
 import { IssueFollow, IssueSupport } from "../models/IssueLinks.js";
+import { User } from "../models/User.js";
 import { ApiError } from "../utils/apiError.js";
 import {
   CATEGORY_LABELS,
@@ -63,8 +64,9 @@ export async function serializeIssues(issues: IssueLean[], viewer: Viewer) {
       team: i.team ?? null,
       round: i.round ?? 0,
       myObservation: viewer.userId ? i.votes?.[observationKey(i, viewer.userId)] ?? null : null,
-      confirmedCount: Object.entries(i.votes ?? {}).filter(([key, answer]) =>
-        key.startsWith("original_") && answer === "present").length,
+      confirmedCount: countVotes(i, "present"),
+      absentCount: countVotes(i, "absent"),
+      needsReview: !!i.reviewFlaggedAt,
       title: i.title,
       description: i.description,
       address: i.address,
@@ -327,6 +329,8 @@ export async function changeStatus(ref: string, actorId: string, status: Status,
     { _id: issue._id, status: issue.status },
     {
       $set: { status, ...(team && { team }) },
+      // An officer has looked at the case, so it no longer needs review.
+      $unset: { reviewFlaggedAt: 1 },
       ...(status === "repair_submitted" && issue.status !== status && { $inc: { round: 1 } }),
       $push: { history: entry },
     },
@@ -366,7 +370,57 @@ export async function observe(ref: string, userId: string, answer: string, round
   ).lean<IssueLean>();
   if (!updated) throw new ApiError(409, "Refresh the issue before voting");
   if (dispute) await notifyIssue(updated, userId, true);
+  if (answer === "absent") return (await flagForReview(updated, userId)) ?? updated;
   return updated;
+}
+
+/** Counts residents' answers on the original report (not on repairs). */
+function countVotes(issue: IssueLean, answer: "present" | "absent"): number {
+  return Object.entries(issue.votes ?? {}).filter(([key, value]) =>
+    key.startsWith("original_") && value === answer).length;
+}
+
+/**
+ * Flags a reported issue for officer review once enough residents say it is
+ * not there. The status is left unchanged. Only the request that sets the flag
+ * sends alerts, so officers are notified once per review.
+ */
+async function flagForReview(issue: IssueLean, actorId: string): Promise<IssueLean | null> {
+  const absent = countVotes(issue, "absent");
+  if (isRepair(issue) || issue.reviewFlaggedAt || absent < env.absentReviewThreshold) return null;
+  const flagged = await Issue.findOneAndUpdate(
+    { _id: issue._id, reviewFlaggedAt: { $exists: false } },
+    {
+      $set: { reviewFlaggedAt: new Date() },
+      $push: { history: {
+        title: "Flagged for review",
+        description: `${absent} residents say this issue is not there. Officer review requested.`,
+        status: issue.status,
+        team: issue.team,
+        at: new Date(),
+      } },
+    },
+    { new: true },
+  ).lean<IssueLean>();
+  if (!flagged) return null;
+
+  const staff = await User.find({
+    role: { $in: ["officer", "moderator"] },
+    status: "active",
+    _id: { $ne: toObjectId(actorId) },
+  }).select("_id").lean();
+  if (staff.length) {
+    await Alert.insertMany(staff.map(u => ({
+      userId: u._id,
+      issueId: flagged._id,
+      type: "review_needed" as const,
+      category: flagged.category,
+      title: `Check ${flagged.code}: ${absent} residents say it is not there`,
+      locationLabel: flagged.address || flagged.title,
+      source: "Needs review",
+    })));
+  }
+  return flagged;
 }
 
 function isDuplicateKey(err: unknown): boolean {

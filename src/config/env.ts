@@ -21,4 +21,6 @@ export const env = {
   uploadDir: path.resolve(process.env.UPLOAD_DIR ?? "uploads"),
   /** Public origin used in photo links. Defaults to the request host. */
   publicBaseUrl: process.env.PUBLIC_BASE_URL,
+  /** "Absent" votes that flag a reported issue for officer review. */
+  absentReviewThreshold: Math.max(1, Number(process.env.ABSENT_REVIEW_THRESHOLD) || 3),
 };

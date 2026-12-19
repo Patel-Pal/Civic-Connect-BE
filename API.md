@@ -44,6 +44,10 @@ Read the current `round` from the issue first. Open and in-progress issues accep
 Repair submitted and unconfirmed issues accept `fixed`, `still_there` or `unsure`.
 Each answer replaces that resident's previous answer in the phase. Only original `present` answers count
 toward `confirmedCount`. The existing `supporterCount` remains separate. The viewer sees `myObservation`.
+Original `absent` answers count toward `absentCount`. When `absentCount` reaches `ABSENT_REVIEW_THRESHOLD`
+(default 3), the issue gets `needsReview: true` and a "Flagged for review" history entry, and every active
+officer and moderator receives one `review_needed` alert. The status does not change. The next officer
+status update (`PATCH /issues/:id/status`) clears the flag.
 Reporters cannot verify their own issues. Notices, resolved cases and disputes are closed to voting.
 
 Entering repair submitted starts a new round. Stale rounds return 409. A `still_there` answer
