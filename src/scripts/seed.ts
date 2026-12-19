@@ -16,7 +16,7 @@ import { Issue } from "../models/Issue.js";
 import { IssueFollow, IssueSupport } from "../models/IssueLinks.js";
 import { User } from "../models/User.js";
 import { changeStatus, createIssue, setFollow, setSupport } from "../services/issue.service.js";
-import type { Category, Status } from "../utils/categories.js";
+import type { Category, Severity, Status } from "../utils/categories.js";
 
 if (process.env.NODE_ENV === "production" && !process.argv.includes("--force")) {
   console.error("Refusing to seed demo data in production. Pass --force to override.");
@@ -47,6 +47,8 @@ interface Demo {
   ageHours: number;
   steps: Status[];
   supporters: number;
+  severity?: Severity;
+  danger?: boolean;
 }
 
 const issues: Demo[] = [
@@ -55,7 +57,7 @@ const issues: Demo[] = [
   { by: "ravi", title: "Streetlight out near Vastrapur Lake", description: "Two consecutive LED poles along the lakefront walkway remain unlit after dusk.", address: "Vastrapur Lake Promenade, Ahmedabad", category: "street_lights", lat: 23.0384, lng: 72.5299, ageHours: 3, steps: ["in_progress", "repair_submitted"], supporters: 5 },
   { by: "meera", title: "Water pipe leaking on Jodhpur Cross Road", description: "Continuous leak flooding the left lane since morning.", address: "Jodhpur Cross Road, Satellite, Ahmedabad", category: "water_leakage", lat: 23.0262, lng: 72.5177, ageHours: 5, steps: [], supporters: 4 },
   { by: "ravi", title: "Blocked storm drain near Kankaria", description: "Drain grate is clogged with plastic and water pools after light rain.", address: "Kankaria Lakefront Road, Maninagar, Ahmedabad", category: "drainage", lat: 22.9962, lng: 72.603, ageHours: 26, steps: ["in_progress"], supporters: 6 },
-  { by: "asha", title: "Road cave-in at Thaltej Cross Road", description: "Section of road has sunk about 30 cm near the signal.", address: "SG Highway, Thaltej, Ahmedabad", category: "pothole", lat: 23.0499, lng: 72.5023, ageHours: 72, steps: [], supporters: 9 },
+  { by: "asha", title: "Road cave-in at Thaltej Cross Road", description: "Section of road has sunk about 30 cm near the signal.", address: "SG Highway, Thaltej, Ahmedabad", category: "pothole", lat: 23.0499, lng: 72.5023, ageHours: 72, steps: [], supporters: 9, severity: "critical", danger: true },
   { by: "ravi", title: "Fallen tree branch blocking footpath", description: "Large branch fell during last night's wind and blocks pedestrians.", address: "100 Feet Road, Prahlad Nagar, Ahmedabad", category: "tree", lat: 23.012, lng: 72.5108, ageHours: 144, steps: ["in_progress", "repair_submitted", "resolved"], supporters: 3 },
   { by: "meera", title: "Water supply cut tomorrow 10am to 2pm", description: "Maintenance of the main line will interrupt supply in Navrangpura.", address: "University Road, Navrangpura, Ahmedabad", category: "notice", lat: 23.0365, lng: 72.5611, ageHours: 4, steps: [], supporters: 2 },
   { by: "ravi", title: "Transformer sparking near Vastrapur garden", description: "Sparks and a burning smell reported from the roadside transformer.", address: "IIM Road, Vastrapur, Ahmedabad", category: "lighting", lat: 23.039, lng: 72.529, ageHours: 240, steps: ["in_progress", "disputed"], supporters: 6 },
@@ -122,6 +124,8 @@ async function main() {
       address: demo.address,
       reporterId: uid(demo.by),
       createdAt: hoursAgo(demo.ageHours),
+      severity: demo.severity,
+      dangerToLife: demo.danger,
     });
     created.push({ id: String(issue._id), demo });
   }

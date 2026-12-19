@@ -4,7 +4,7 @@ import { CATEGORIES, type Category } from "../utils/categories.js";
 export interface IAlert {
   userId: Types.ObjectId;
   issueId: Types.ObjectId;
-  type: "nearby_issue" | "status_change" | "review_needed";
+  type: "nearby_issue" | "status_change" | "review_needed" | "critical_issue";
   title: string;
   locationLabel: string;
   category: Category;
@@ -17,7 +17,7 @@ const alertSchema = new Schema<IAlert>(
   {
     userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     issueId: { type: Schema.Types.ObjectId, ref: "Issue", required: true },
-    type: { type: String, enum: ["nearby_issue", "status_change", "review_needed"], required: true },
+    type: { type: String, enum: ["nearby_issue", "status_change", "review_needed", "critical_issue"], required: true },
     title: { type: String, required: true, maxlength: 200 },
     locationLabel: { type: String, default: "", maxlength: 300 },
     category: { type: String, enum: CATEGORIES, required: true },

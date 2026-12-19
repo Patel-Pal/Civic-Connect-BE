@@ -1,5 +1,12 @@
 import mongoose, { Schema, type Types } from "mongoose";
-import { CATEGORIES, STATUSES, type Category, type Status } from "../utils/categories.js";
+import {
+  CATEGORIES,
+  SEVERITIES,
+  STATUSES,
+  type Category,
+  type Severity,
+  type Status,
+} from "../utils/categories.js";
 
 export interface IHistoryEntry {
   title: string;
@@ -25,6 +32,12 @@ export interface IIssue {
   votes?: Record<string, string>;
   /** Set when enough residents report the issue is not there. Cleared by an officer update. */
   reviewFlaggedAt?: Date;
+  severity: Severity;
+  /** Who set the current severity. Officer-set severity counts as verified. */
+  severitySource: "default" | "reporter" | "officer";
+  dangerToLife: boolean;
+  /** Last time an officer updated the case. */
+  officerReviewedAt?: Date;
   supporterCount: number;
   history: IHistoryEntry[];
   createdAt: Date;
@@ -69,6 +82,10 @@ const issueSchema = new Schema<IIssue>(
     round: { type: Number, default: 0 },
     votes: { type: Schema.Types.Mixed, default: {} },
     reviewFlaggedAt: Date,
+    severity: { type: String, enum: SEVERITIES, default: "moderate", index: true },
+    severitySource: { type: String, enum: ["default", "reporter", "officer"], default: "default" },
+    dangerToLife: { type: Boolean, default: false },
+    officerReviewedAt: Date,
     supporterCount: { type: Number, default: 0, min: 0 },
     history: { type: [historySchema], default: [] },
   },

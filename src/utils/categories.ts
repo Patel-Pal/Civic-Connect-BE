@@ -95,3 +95,48 @@ export function normalizeCategory(raw: unknown): Category | null {
 export function normalizeStatus(raw: unknown): Status | null {
   return STATUS_ALIASES[key(raw)] ?? null;
 }
+
+export const SEVERITIES = ["low", "moderate", "high", "critical"] as const;
+export type Severity = (typeof SEVERITIES)[number];
+
+export const SEVERITY_LABELS: Record<Severity, string> = {
+  low: "Low",
+  moderate: "Moderate",
+  high: "High",
+  critical: "Critical",
+};
+
+/** Higher is more serious. Used for sorting and comparisons. */
+export const SEVERITY_RANK: Record<Severity, number> = {
+  low: 0,
+  moderate: 1,
+  high: 2,
+  critical: 3,
+};
+
+/** Severity used when the reporter does not choose one. */
+export const DEFAULT_SEVERITY: Record<Category, Severity> = {
+  pothole: "moderate",
+  garbage: "low",
+  water_leakage: "moderate",
+  street_lights: "moderate",
+  lighting: "high",
+  drainage: "moderate",
+  tree: "moderate",
+  notice: "low",
+  other: "low",
+};
+
+export function normalizeSeverity(raw: unknown): Severity | null {
+  const value = String(raw ?? "").trim().toLowerCase();
+  return (SEVERITIES as readonly string[]).includes(value) ? (value as Severity) : null;
+}
+
+/**
+ * Severity a new report starts with. "Anyone in danger" raises it to at least
+ * high. Only the reporter's explicit choice can make it critical.
+ */
+export function initialSeverity(category: Category, chosen?: Severity | null, dangerToLife = false): Severity {
+  const base = chosen ?? DEFAULT_SEVERITY[category];
+  return dangerToLife && SEVERITY_RANK[base] < SEVERITY_RANK.high ? "high" : base;
+}

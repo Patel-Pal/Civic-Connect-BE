@@ -23,4 +23,8 @@ export const env = {
   publicBaseUrl: process.env.PUBLIC_BASE_URL,
   /** "Absent" votes that flag a reported issue for officer review. */
   absentReviewThreshold: Math.max(1, Number(process.env.ABSENT_REVIEW_THRESHOLD) || 3),
+  /** "Present" votes that verify a reporter's critical severity without an officer. */
+  criticalConfirmations: Math.max(1, Number(process.env.CRITICAL_CONFIRMATIONS) || 2),
+  /** "Present" votes that make a report "community verified". */
+  communityVerifiedThreshold: Math.max(1, Number(process.env.COMMUNITY_VERIFIED_THRESHOLD) || 3),
 };

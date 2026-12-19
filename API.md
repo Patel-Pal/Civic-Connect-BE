@@ -20,12 +20,12 @@ the endpoint works without a token but fills in `isSaved` / `isSupported` when o
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET | `/issues` | optional | Nearby issues. Query: `lat`, `lng` (both or neither), `radius` (m, default 50000), `category`, `status`, `since` (`24h`, `7d`, `30d` or ISO date), `q`, `sort` (`nearest`, `newest`, `support`, `relevant`), `page`, `limit` (max 100). Returns `{issues, page, limit, total, hasMore}`. |
+| GET | `/issues` | optional | Nearby issues. Query: `lat`, `lng` (both or neither), `radius` (m, default 50000), `category`, `status`, `since` (`24h`, `7d`, `30d` or ISO date), `q`, `sort` (`nearest`, `newest`, `support`, `relevant`), `severity` (`high` or a list such as `high,critical`), `page`, `limit` (max 100). Returns `{issues, page, limit, total, hasMore}`. |
 | GET | `/issues/:id` | optional | One issue by id or code (`CC-1001`). Returns `{issue}`. |
-| POST | `/issues` | yes | Report an issue. Body: `category`, `title`, `description?`, `latitude`, `longitude`, `locationLabel?`, `imageUrl?` (from `/uploads`). Automatically follows the report and returns the issue (201). |
+| POST | `/issues` | yes | Report an issue. Body: `category`, `title`, `description?`, `latitude`, `longitude`, `locationLabel?`, `imageUrl?`, `severity?`, `dangerToLife?` (from `/uploads`). Automatically follows the report and returns the issue (201). |
 | POST / DELETE | `/issues/:id/support` | yes | Support or withdraw support. Idempotent. Returns `{issue}`. |
 | POST / DELETE | `/issues/:id/follow` | yes | Follow or unfollow. Idempotent. Returns `{issue}`. |
-| PATCH | `/issues/:id/status` | officer, moderator | Body: `status`, `note?`, `team?`, `imageUrl?`. Adds a history entry and alerts followers and the reporter. |
+| PATCH | `/issues/:id/status` | officer, moderator | Body: `status`, `note?`, `team?`, `imageUrl?`, `severity?`. Adds a history entry and alerts followers and the reporter. |
 | POST | `/uploads` | yes | `multipart/form-data`, field `photo` (JPEG, PNG or WebP, 5 MB max). Returns `{imageUrl}`. |
 
 Issue fields: `id, code, title, description, address, category, status, latitude, longitude,
@@ -55,6 +55,26 @@ opens a dispute, adds history and triggers updates. Officers decide when to reso
 Use the status endpoint with an uploaded photo URL and team name for evidence.
 History entries include `team` and `imageUrl`. A new note or assignment can keep the same status.
 Search includes category labels. Use `sort=support` for descending supporter count.
+
+## Severity and credibility
+
+Every issue has `severity` (`low`, `moderate`, `high`, `critical`), `severityVerified`, `dangerToLife`
+and `credibility`. `GET /meta/categories` also lists the severities.
+
+- **On report:** the reporter may send `severity`. Without it, the category decides: garbage, notice and
+  other are low, lighting is high, the rest are moderate. `dangerToLife: true` raises it to at least high.
+- **Verification:** a severity is verified when an officer set it, or when `CRITICAL_CONFIRMATIONS`
+  residents (default 2) vote `present`. A disputed or flagged issue is never verified.
+- **Officers:** `PATCH /issues/:id/status` with `severity` sets it and marks it verified. Changing only the
+  severity is allowed and adds a "Severity updated" history entry.
+- **Alerts:** low reports send no nearby alerts. High and critical reach twice the alert radius, and the
+  title says "high severity", "possible critical" (unverified) or "critical". Every critical report also
+  sends one `critical_issue` alert to each active officer and moderator.
+- **Sorting:** `sort=relevant` scores `severity rank x 3000 + supporters x 100 - distance / 50`, so one
+  severity level outweighs 30 supporters. An unverified critical ranks the same as high.
+- **`credibility`**, first match wins: `disputed` (status is disputed), `needs_review` (absent votes
+  flagged it), `authority_verified` (an officer updated the case), `community_verified`
+  (`COMMUNITY_VERIFIED_THRESHOLD` present votes, default 3), otherwise `unverified`.
 
 ## Current user
 

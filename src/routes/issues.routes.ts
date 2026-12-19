@@ -16,7 +16,19 @@ import {
   type Viewer,
 } from "../services/issue.service.js";
 import { ApiError } from "../utils/apiError.js";
-import { normalizeCategory, normalizeStatus } from "../utils/categories.js";
+import { normalizeCategory, normalizeSeverity, normalizeStatus, type Severity } from "../utils/categories.js";
+
+/** Parses "high" or "high,critical" into a list of severities, or null if any value is unknown. */
+function parseSeverities(value: unknown): Severity[] | null {
+  const parts = String(value ?? "").split(",").map(s => s.trim()).filter(Boolean);
+  const parsed = parts.map(normalizeSeverity);
+  return parts.length && parsed.every(Boolean) ? (parsed as Severity[]) : null;
+}
+
+const severityField = () => body("severity")
+  .optional({ values: "null" })
+  .custom(v => normalizeSeverity(v) !== null)
+  .withMessage("Severity must be low, moderate, high or critical");
 import { baseUrl, wrap } from "../utils/http.js";
 
 const photoField = () => body("imageUrl")
@@ -76,6 +88,10 @@ issuesRouter.get(
   query("since").optional().custom(v => parseSince(v) !== null).withMessage("Check your since filter"),
   query("q").optional().isString().trim().isLength({ max: 100 }),
   query("sort").optional().isIn(["nearest", "newest", "support", "relevant"]),
+  query("severity")
+    .optional()
+    .custom(v => v === "all" || parseSeverities(v) !== null)
+    .withMessage("Unknown severity"),
   query("page").optional().isInt({ min: 1, max: 10000 }).toInt(),
   query("limit").optional().isInt({ min: 1, max: 100 }).toInt(),
   wrap(async req => {
@@ -93,6 +109,7 @@ issuesRouter.get(
         since: q.since ? parseSince(q.since)! : undefined,
         q: q.q || undefined,
         sort: q.sort ?? "nearest",
+        severities: q.severity && q.severity !== "all" ? parseSeverities(q.severity)! : undefined,
         page: q.page ?? 1,
         limit: q.limit ?? 50,
       },
@@ -119,6 +136,8 @@ issuesRouter.post(
   body("latitude").isFloat({ min: -90, max: 90 }).toFloat().withMessage("Check the location"),
   body("longitude").isFloat({ min: -180, max: 180 }).toFloat().withMessage("Check the location"),
   body("locationLabel").optional({ values: "falsy" }).isString().trim().isLength({ max: 300 }),
+  severityField(),
+  body("dangerToLife").optional().isBoolean({ strict: true }).withMessage("dangerToLife must be true or false"),
   photoField(),
   wrap(async req => {
     const b = matchedData(req, { locations: ["body"] });
@@ -131,6 +150,8 @@ issuesRouter.post(
       address: b.locationLabel,
       imageUrl: b.imageUrl || undefined,
       reporterId: req.userId!,
+      severity: b.severity ? normalizeSeverity(b.severity)! : undefined,
+      dangerToLife: b.dangerToLife === true,
     });
     await setFollow(String(issue._id), req.userId!, true);
     return await serializeIssue(issue, viewerOf(req));
@@ -161,10 +182,12 @@ issuesRouter.patch(
   body("status").custom(v => normalizeStatus(v) !== null).withMessage("Choose a valid status"),
   photoField(),
   body("team").optional().isString().trim().isLength({ min: 1, max: 100 }),
+  severityField(),
   body("note").optional({ values: "falsy" }).isString().trim().isLength({ max: 500 }),
   wrap(async req => {
     const b = matchedData(req, { locations: ["body"] });
-    const issue = await changeStatus(req.params.id as string, req.userId!, normalizeStatus(b.status)!, b.note, b.team, b.imageUrl);
+    const issue = await changeStatus(req.params.id as string, req.userId!, normalizeStatus(b.status)!, b.note, b.team, b.imageUrl,
+      b.severity ? normalizeSeverity(b.severity)! : undefined);
     return { issue: await serializeIssue(issue, viewerOf(req)) };
   }),
 );

@@ -89,8 +89,11 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     const search = await call("GET", `/api/issues?${ahmedabad}&q=law%20garden`);
     assert.equal(search.total, 1);
     const relevant = await call("GET", `/api/issues?${ahmedabad}&sort=relevant`);
-    const score = i => i.supporterCount * 100 - i.distanceMeters / 50;
-    assert.equal(relevant.issues[0].title, "Overflowing garbage bin near crossroads");
+    const rank = i => ({ low: 0, moderate: 1, high: 2 })[i.severity] ?? (i.severityVerified ? 3 : 2);
+    const score = i => rank(i) * 3000 + i.supporterCount * 100 - i.distanceMeters / 50;
+    // The unverified critical cave-in ranks as high, ahead of the more-supported garbage bin.
+    assert.equal(relevant.issues[0].title, "Road cave-in at Thaltej Cross Road");
+    assert.equal(relevant.issues[0].severityVerified, false);
     const scores = relevant.issues.map(score);
     assert.deepEqual(scores, [...scores].sort((a, b) => b - a));
     const newest = await call("GET", `/api/issues?${ahmedabad}&sort=newest&limit=2&page=2`);
@@ -324,6 +327,88 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     const detail = (await call("GET", url)).issue;
     assert.equal(detail.needsReview, false);
     assert.equal(detail.absentCount, 3);
+  });
+
+  await t.test("severity: defaults, danger flag, alerts, verification, filter and officer override", async () => {
+    const meera = await login("meera");
+    const moderator = await login("moderator");
+    // An isolated saved place (Rajkot) so earlier tests' settings do not interfere.
+    const home = { lat: 22.3039, lng: 70.8022 };
+    await call("POST", "/api/alert-places", {
+      token: meera, status: 201,
+      body: { label: "Rajkot", latitude: home.lat, longitude: home.lng, radiusMeters: 1000 },
+    });
+    // 0.0135 degrees of latitude is about 1.5 km: outside 1 km, inside the doubled 2 km.
+    const far = home.lat + 0.0135;
+    const report = (body, status = 201) => call("POST", "/api/issues", {
+      token: asha, status, body: { title: "Test", latitude: home.lat, longitude: home.lng, ...body },
+    });
+    const meeraAlerts = async id => (await call("GET", "/api/alerts", { token: meera })).alerts.filter(a => a.issueId === id);
+    const staffAlerts = async (token, id) =>
+      (await call("GET", "/api/alerts", { token })).alerts.filter(a => a.issueId === id && a.type === "critical_issue");
+
+    await report({ category: "pothole", severity: "extreme" }, 400);
+    await report({ category: "pothole", dangerToLife: "yes" }, 400);
+
+    const low = await report({ category: "garbage" });
+    assert.equal(low.severity, "low", "garbage defaults to low");
+    assert.equal(low.credibility, "unverified");
+    assert.equal((await meeraAlerts(low.id)).length, 0, "low severity sends no nearby alerts");
+
+    const moderate = await report({ category: "pothole" });
+    assert.equal(moderate.severity, "moderate");
+    assert.equal((await meeraAlerts(moderate.id))[0].title, "New pothole reported nearby");
+
+    const danger = await report({ category: "garbage", dangerToLife: true });
+    assert.equal(danger.severity, "high", "danger to life raises low to high");
+    assert.equal(danger.dangerToLife, true);
+    assert.equal((await meeraAlerts(danger.id))[0].title, "New high severity garbage reported nearby");
+
+    const farModerate = await report({ category: "pothole", latitude: far });
+    assert.equal((await meeraAlerts(farModerate.id)).length, 0, "moderate does not reach 1.5 km");
+    const farHigh = await report({ category: "pothole", severity: "high", latitude: far });
+    assert.equal((await meeraAlerts(farHigh.id)).length, 1, "high reaches twice the radius");
+
+    const critical = await report({ category: "drainage", severity: "critical", title: "Open manhole" });
+    assert.equal(critical.severity, "critical");
+    assert.equal(critical.severityVerified, false);
+    assert.equal((await meeraAlerts(critical.id))[0].title, "New possible critical drainage reported nearby");
+    const [officerAlert] = await staffAlerts(officer, critical.id);
+    assert.equal(officerAlert.title, `Critical report ${critical.code}: Open manhole (unverified)`);
+    assert.equal((await staffAlerts(moderator, critical.id)).length, 1);
+    assert.equal((await staffAlerts(meera, critical.id)).length, 0, "residents get no staff alert");
+
+    const url = "/api/issues/" + critical.id;
+    const residents = await Promise.all(["resident1", "resident2", "resident3"].map(login));
+    const vote = token => call("PUT", url + "/observation", { token, body: { answer: "present", round: 0 } });
+    await vote(residents[0]);
+    const second = (await vote(residents[1])).issue;
+    assert.equal(second.severityVerified, true, "2 present votes verify critical");
+    assert.equal(second.credibility, "unverified", "community verified needs 3");
+    assert.equal((await vote(residents[2])).issue.credibility, "community_verified");
+
+    const nearby = `/api/issues?lat=${home.lat}&lng=${home.lng}&radius=3000`;
+    const onlyCritical = await call("GET", nearby + "&severity=critical");
+    assert.deepEqual(onlyCritical.issues.map(i => i.id), [critical.id]);
+    const serious = await call("GET", nearby + "&severity=high,critical");
+    assert.deepEqual(new Set(serious.issues.map(i => i.severity)), new Set(["high", "critical"]));
+    await call("GET", nearby + "&severity=bogus", { status: 400 });
+    const top = await call("GET", nearby + "&sort=relevant");
+    assert.equal(top.issues[0].id, critical.id, "verified critical ranks first");
+
+    const status = url + "/status";
+    await call("PATCH", status, { token: officer, body: { status: "open", severity: "huge" }, status: 400 });
+    const lowered = (await call("PATCH", status, { token: officer, body: { status: "open", severity: "high" } })).issue;
+    assert.equal(lowered.severity, "high");
+    assert.equal(lowered.status, "open");
+    assert.equal(lowered.history[0].title, "Severity updated");
+    assert.equal(lowered.history[0].description, "Severity set to High");
+    assert.equal(lowered.severityVerified, true);
+    assert.equal(lowered.credibility, "authority_verified");
+    await call("PATCH", status, { token: officer, body: { status: "open", severity: "high" }, status: 409 });
+
+    const meta = await call("GET", "/api/meta/categories");
+    assert.deepEqual(meta.severities.map(s => s.key), ["low", "moderate", "high", "critical"]);
   });
 
   await t.test("profile, password change and metadata", async () => {

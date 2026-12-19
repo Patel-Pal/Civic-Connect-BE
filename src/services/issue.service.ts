@@ -11,8 +11,12 @@ import { User } from "../models/User.js";
 import { ApiError } from "../utils/apiError.js";
 import {
   CATEGORY_LABELS,
+  SEVERITY_LABELS,
+  SEVERITY_RANK,
   STATUS_LABELS,
+  initialSeverity,
   type Category,
+  type Severity,
   type Status,
 } from "../utils/categories.js";
 import { escapeRegex } from "../utils/http.js";
@@ -67,6 +71,10 @@ export async function serializeIssues(issues: IssueLean[], viewer: Viewer) {
       confirmedCount: countVotes(i, "present"),
       absentCount: countVotes(i, "absent"),
       needsReview: !!i.reviewFlaggedAt,
+      severity: i.severity ?? "moderate",
+      severityVerified: isSeverityVerified(i),
+      dangerToLife: i.dangerToLife ?? false,
+      credibility: credibilityOf(i),
       title: i.title,
       description: i.description,
       address: i.address,
@@ -117,9 +125,50 @@ export interface ListQuery {
   since?: Date;
   q?: string;
   sort: "nearest" | "newest" | "support" | "relevant";
+  /** Only issues with one of these severities. */
+  severities?: Severity[];
   page: number;
   limit: number;
 }
+
+/**
+ * Severity rank (0 to 3) computed inside MongoDB for sorting. Mirrors
+ * isSeverityVerified: an unverified critical ranks the same as high, so a
+ * single report cannot jump to the top of the list.
+ */
+const PRESENT_VOTES = {
+  $size: {
+    $filter: {
+      input: { $objectToArray: { $ifNull: ["$votes", {}] } },
+      cond: {
+        $and: [
+          { $eq: [{ $substrCP: ["$$this.k", 0, 9] }, "original_"] },
+          { $eq: ["$$this.v", "present"] },
+        ],
+      },
+    },
+  },
+};
+const SEVERITY_VERIFIED = {
+  $and: [
+    { $eq: [{ $ifNull: ["$reviewFlaggedAt", null] }, null] },
+    { $ne: ["$status", "disputed"] },
+    { $or: [{ $eq: ["$severitySource", "officer"] }, { $gte: [PRESENT_VOTES, env.criticalConfirmations] }] },
+  ],
+};
+const SEVERITY_SCORE_RANK = {
+  $switch: {
+    branches: [
+      { case: { $eq: ["$severity", "low"] }, then: SEVERITY_RANK.low },
+      { case: { $eq: ["$severity", "high"] }, then: SEVERITY_RANK.high },
+      {
+        case: { $eq: ["$severity", "critical"] },
+        then: { $cond: [SEVERITY_VERIFIED, SEVERITY_RANK.critical, SEVERITY_RANK.high] },
+      },
+    ],
+    default: SEVERITY_RANK.moderate,
+  },
+};
 
 export async function listIssues(query: ListQuery, viewer: Viewer) {
   const hasGeo = query.lat !== undefined && query.lng !== undefined;
@@ -127,6 +176,12 @@ export async function listIssues(query: ListQuery, viewer: Viewer) {
   if (query.category) match.category = query.category;
   if (query.status) match.status = query.status;
   if (query.since) match.createdAt = { $gte: query.since };
+  if (query.severities?.length) {
+    // Issues saved before severity existed count as moderate.
+    match.severity = query.severities.includes("moderate")
+      ? { $in: [...query.severities, null] }
+      : { $in: query.severities };
+  }
   if (query.q) {
     const rx = new RegExp(escapeRegex(query.q), "i");
     match.$or = [{ title: rx }, { address: rx }, { code: rx }, { category: { $in: Object.keys(CATEGORY_LABELS).filter(k => rx.test(CATEGORY_LABELS[k as Category]) || rx.test(k)) } }];
@@ -149,9 +204,11 @@ export async function listIssues(query: ListQuery, viewer: Viewer) {
   pipeline.push({
     $addFields: {
       score: {
-        $subtract: [
+        $add: [
+          // Severity outweighs popularity: one level is worth 30 supporters.
+          { $multiply: [SEVERITY_SCORE_RANK, 3000] },
           { $multiply: ["$supporterCount", 100] },
-          { $divide: [{ $ifNull: ["$distanceMeters", 0] }, 50] },
+          { $multiply: [-1, { $divide: [{ $ifNull: ["$distanceMeters", 0] }, 50] }] },
         ],
       },
     },
@@ -228,6 +285,10 @@ export interface NewIssue {
   reporterId: string;
   /** Only used by the seed script to backdate demo data. */
   createdAt?: Date;
+  /** Reporter's choice. Defaults by category when omitted. */
+  severity?: Severity;
+  /** "Is anyone in danger right now?" Raises severity to at least high. */
+  dangerToLife?: boolean;
 }
 
 function validatePhoto(imageUrl?: string) {
@@ -250,6 +311,9 @@ export async function createIssue(input: NewIssue): Promise<IssueLean> {
     location: { type: "Point", coordinates: [input.longitude, input.latitude] },
     imageUrl: input.imageUrl,
     reporterId: toObjectId(input.reporterId),
+    severity: initialSeverity(input.category, input.severity, input.dangerToLife),
+    severitySource: input.severity || input.dangerToLife ? "reporter" : "default",
+    dangerToLife: input.dangerToLife ?? false,
     history: [
       { title: "Reported", description: "Resident submitted a report", status: "open", at },
     ],
@@ -257,16 +321,49 @@ export async function createIssue(input: NewIssue): Promise<IssueLean> {
   });
   const issue = doc.toObject() as IssueLean;
   await notifyIssue(issue, String(issue.reporterId), false);
+  if (issue.severity === "critical") await alertStaffAboutCritical(issue);
   return issue;
 }
 
+/** Severity label used in alert titles, for example "High severity pothole". */
+function severityPrefix(issue: IssueLean): string {
+  if (issue.severity === "critical") {
+    return isSeverityVerified(issue) ? "Critical " : "Possible critical ";
+  }
+  return issue.severity === "high" ? "High severity " : "";
+}
+
+/** Officers and moderators hear about every critical report so they can check it quickly. */
+async function alertStaffAboutCritical(issue: IssueLean): Promise<void> {
+  const staff = await User.find({
+    role: { $in: ["officer", "moderator"] },
+    status: "active",
+    _id: { $ne: issue.reporterId },
+  }).select("_id").lean();
+  if (!staff.length) return;
+  const verified = isSeverityVerified(issue);
+  await Alert.insertMany(staff.map(u => ({
+    userId: u._id,
+    issueId: issue._id,
+    type: "critical_issue" as const,
+    category: issue.category,
+    title: `Critical report ${issue.code}: ${issue.title}${verified ? "" : " (unverified)"}`,
+    locationLabel: issue.address || issue.title,
+    source: issue.dangerToLife ? "Danger to life" : "Critical severity",
+  })));
+}
+
 async function notifyIssue(issue: IssueLean, actor: string, update: boolean) {
+  // Low-severity reports only appear on the map. Updates still reach followers.
+  if (!update && issue.severity === "low") return;
+  // High and critical reports reach residents twice as far away.
+  const reach = !update && SEVERITY_RANK[issue.severity ?? "moderate"] >= SEVERITY_RANK.high ? 2 : 1;
   await AlertSettings.init();
   const near: IIssue["location"] = { type: "Point", coordinates: [...issue.location.coordinates] };
-  const geo = { $geoNear: { near, distanceField: "dist", spherical: true, maxDistance: MAX_RADIUS_METERS } };
+  const geo = { $geoNear: { near, distanceField: "dist", spherical: true, maxDistance: MAX_RADIUS_METERS * reach } };
   const [places, nearby, followers] = await Promise.all([
     AlertPlace.aggregate([geo]),
-    AlertSettings.aggregate([geo, { $set: { radiusMeters: { $ifNull: ["$radiusMeters", 500] } } }, { $match: { near: true, $expr: { $lte: ["$dist", "$radiusMeters"] } } }]),
+    AlertSettings.aggregate([geo, { $set: { radiusMeters: { $ifNull: ["$radiusMeters", 500] } } }, { $match: { near: true, $expr: { $lte: ["$dist", { $multiply: ["$radiusMeters", reach] }] } } }]),
     update ? IssueFollow.find({ issueId: issue._id }).select("userId").lean() : [],
   ]);
   const recipients = new Map<string, Set<string>>();
@@ -285,7 +382,7 @@ async function notifyIssue(issue: IssueLean, actor: string, update: boolean) {
   const prefs = new Map(settings.map(p => [String(p.userId), p]));
   for (const place of places) {
     const p = prefs.get(String(place.userId));
-    if (p?.places !== false && place.dist <= (p?.radiusMeters ?? place.radiusMeters)) {
+    if (p?.places !== false && place.dist <= (p?.radiusMeters ?? place.radiusMeters) * reach) {
       add(place.userId, "Saved place · " + place.label);
     }
   }
@@ -295,7 +392,7 @@ async function notifyIssue(issue: IssueLean, actor: string, update: boolean) {
       userId, issueId: issue._id, category: issue.category,
       type: update ? "status_change" : "nearby_issue",
       title: update ? issue.title + " · " + STATUS_LABELS[issue.status]
-        : "New " + CATEGORY_LABELS[issue.category].toLowerCase() + " reported nearby",
+        : "New " + (severityPrefix(issue) + CATEGORY_LABELS[issue.category]).toLowerCase() + " reported nearby",
       locationLabel: issue.address || issue.title,
       source: [...reasons].join(" · "),
       createdAt: update ? new Date() : issue.createdAt,
@@ -312,23 +409,39 @@ const STATUS_NOTES: Record<Status, string> = {
   disputed: "Resolution disputed, under review",
 };
 
-export async function changeStatus(ref: string, actorId: string, status: Status, note?: string, team?: string, imageUrl?: string) {
+export async function changeStatus(
+  ref: string,
+  actorId: string,
+  status: Status,
+  note?: string,
+  team?: string,
+  imageUrl?: string,
+  severity?: Severity,
+) {
   validatePhoto(imageUrl);
   const issue = await findIssue(ref);
-  if (issue.status === status && !note && !team && !imageUrl) {
+  const severityChanged = !!severity &&
+    (severity !== issue.severity || issue.severitySource !== "officer");
+  if (issue.status === status && !note && !team && !imageUrl && !severityChanged) {
     throw new ApiError(409, `Issue is already ${STATUS_LABELS[status].toLowerCase()}`);
   }
+  const severityNote = severityChanged ? `Severity set to ${SEVERITY_LABELS[severity!]}` : "";
   const entry = {
     team: team ?? issue.team, imageUrl,
-    title: STATUS_LABELS[status],
-    description: note?.trim() || STATUS_NOTES[status],
+    title: issue.status === status && severityChanged && !note ? "Severity updated" : STATUS_LABELS[status],
+    description: note?.trim() || severityNote || STATUS_NOTES[status],
     status,
     at: new Date(),
   };
   const updated = await Issue.findOneAndUpdate(
     { _id: issue._id, status: issue.status },
     {
-      $set: { status, ...(team && { team }) },
+      $set: {
+        status,
+        officerReviewedAt: new Date(),
+        ...(team && { team }),
+        ...(severityChanged && { severity, severitySource: "officer" }),
+      },
       // An officer has looked at the case, so it no longer needs review.
       $unset: { reviewFlaggedAt: 1 },
       ...(status === "repair_submitted" && issue.status !== status && { $inc: { round: 1 } }),
@@ -378,6 +491,28 @@ export async function observe(ref: string, userId: string, answer: string, round
 function countVotes(issue: IssueLean, answer: "present" | "absent"): number {
   return Object.entries(issue.votes ?? {}).filter(([key, value]) =>
     key.startsWith("original_") && value === answer).length;
+}
+
+/**
+ * A severity is verified when an officer set it, or when enough residents
+ * confirmed the issue is there. A report flagged for review is never verified.
+ */
+export function isSeverityVerified(issue: IssueLean): boolean {
+  if (issue.reviewFlaggedAt || issue.status === "disputed") return false;
+  return issue.severitySource === "officer" ||
+    countVotes(issue, "present") >= env.criticalConfirmations;
+}
+
+export type Credibility =
+  | "disputed" | "needs_review" | "authority_verified" | "community_verified" | "unverified";
+
+/** How far the report can be trusted, worked out from votes and officer actions. */
+export function credibilityOf(issue: IssueLean): Credibility {
+  if (issue.status === "disputed") return "disputed";
+  if (issue.reviewFlaggedAt) return "needs_review";
+  if (issue.officerReviewedAt || issue.severitySource === "officer") return "authority_verified";
+  if (countVotes(issue, "present") >= env.communityVerifiedThreshold) return "community_verified";
+  return "unverified";
 }
 
 /**
