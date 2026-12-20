@@ -37,6 +37,10 @@ Input also accepts aliases such as `waterLeakage`, `potholes` and `plantTreeIssu
 Statuses: `open, in_progress, repair_submitted, resolved, disputed, unconfirmed`.
 `GET /meta/categories` lists both with labels.
 
+## Before creating a report
+
+GET /issues?duplicateCheck=true&lat=21.1986&lng=72.7906 lists active incidents within 100 metres of the selected pin, nearest first. Includes open, in-progress and repair-submitted cases. Excludes notices. Use page and limit as usual. Suggestions are optional and never block creation.
+
 ## Resident verification and repair history
 
 Authenticated `PUT /issues/:id/observation` takes `{"round":0,"answer":"present"}` and returns `{issue}`.

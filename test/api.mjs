@@ -70,6 +70,13 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     const data = await call("GET", `/api/issues?${ahmedabad}`);
     assert.equal(data.total, 9);
     assert.ok(data.issues.every(i => i.address.includes("Ahmedabad")));
+    const active = data.issues.find(i => i.status === "open" && i.category !== "notice");
+    const matches = await call("GET", `/api/issues?duplicateCheck=true&lat=${active.latitude}&lng=${active.longitude}&radius=50000`);
+    assert.ok(matches.issues.some(i => i.id === active.id));
+    assert.ok(matches.issues.every(i => i.distanceMeters <= 100 && i.category !== "notice" &&
+      ["open","in_progress","repair_submitted"].includes(i.status)));
+    const empty = await call("GET", "/api/issues?duplicateCheck=true&lat=0&lng=0");
+    assert.equal(empty.total, 0);
     const distances = data.issues.map(i => i.distanceMeters);
     assert.deepEqual(distances, [...distances].sort((a, b) => a - b));
     assert.ok(data.issues.every(i => i.isSaved === false && i.isSupported === false));

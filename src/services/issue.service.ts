@@ -242,6 +242,7 @@ export async function findIssue(ref: string): Promise<IssueLean> {
 }
 
 export interface ListQuery {
+  duplicateCheck?: boolean;
   lat?: number;
   lng?: number;
   radius: number;
@@ -305,6 +306,10 @@ export async function listIssues(query: ListQuery, viewer: Viewer) {
   if (query.reopened) {
     match.reopens = { $gt: 0 };
     if (!query.status) match.status = { $nin: ["resolved", "unconfirmed"] };
+  }
+  if (query.duplicateCheck) {
+    match.status = { $in: ["open", "in_progress", "repair_submitted"] };
+    match.category = { $ne: "notice" };
   }
   if (query.since) match.createdAt = { $gte: query.since };
   if (query.severities?.length) {

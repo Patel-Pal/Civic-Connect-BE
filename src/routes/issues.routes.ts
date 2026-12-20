@@ -77,6 +77,7 @@ issuesRouter.get(
   optionalAuth,
   query("lat").optional().isFloat({ min: -90, max: 90 }).toFloat(),
   query("lng").optional().isFloat({ min: -180, max: 180 }).toFloat(),
+  query("duplicateCheck").optional().isIn(["true","false"]),
   query("radius").optional().isInt({ min: 100, max: 200000 }).toInt(),
   query("category")
     .optional()
@@ -100,6 +101,13 @@ issuesRouter.get(
     const q = matchedData(req, { locations: ["query"] });
     if ((q.lat === undefined) !== (q.lng === undefined)) {
       throw new ApiError(400, "Send both lat and lng");
+    }
+    if (q.duplicateCheck === "true") {
+      if (q.lat === undefined) throw new ApiError(400, "Select an incident location");
+      return listIssues({
+        lat: q.lat, lng: q.lng, radius: 100, duplicateCheck: true,
+        sort: "nearest", page: q.page ?? 1, limit: q.limit ?? 50,
+      }, viewerOf(req));
     }
     return listIssues(
       {
