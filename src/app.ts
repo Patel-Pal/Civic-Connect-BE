@@ -35,6 +35,11 @@ export function createApp() {
       },
     }),
   );
+  // Read-only fallback for the Surat examples when local uploads are ephemeral.
+  app.use("/uploads", express.static("demo/surat", { index: false, dotfiles: "deny" }));
+  app.use("/demo/credits", (_req, res) => {
+    res.type("text/plain").sendFile("demo/CREDITS.md", { root: process.cwd() });
+  });
   app.use("/api/auth", authRouter);
   app.use("/api/issues", issuesRouter);
   app.use("/api/users", usersRouter);
