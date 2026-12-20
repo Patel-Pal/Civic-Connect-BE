@@ -89,6 +89,7 @@ issuesRouter.get(
   query("since").optional().custom(v => parseSince(v) !== null).withMessage("Check your since filter"),
   query("q").optional().isString().trim().isLength({ max: 100 }),
   query("sort").optional().isIn(["nearest", "newest", "support", "relevant"]),
+  query("reopened").optional().isBoolean().toBoolean(),
   query("severity")
     .optional()
     .custom(v => v === "all" || parseSeverities(v) !== null)
@@ -111,6 +112,7 @@ issuesRouter.get(
         q: q.q || undefined,
         sort: q.sort ?? "nearest",
         severities: q.severity && q.severity !== "all" ? parseSeverities(q.severity)! : undefined,
+        reopened: q.reopened === true,
         page: q.page ?? 1,
         limit: q.limit ?? 50,
       },
@@ -188,7 +190,7 @@ issuesRouter.patch(
   wrap(async req => {
     const b = matchedData(req, { locations: ["body"] });
     const issue = await changeStatus(req.params.id as string, req.userId!, normalizeStatus(b.status)!, b.note, b.team, b.imageUrl,
-      b.severity ? normalizeSeverity(b.severity)! : undefined);
+      b.severity ? normalizeSeverity(b.severity)! : undefined, true);
     return { issue: await serializeIssue(issue, viewerOf(req)) };
   }),
 );

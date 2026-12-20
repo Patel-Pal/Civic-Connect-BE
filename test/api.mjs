@@ -484,7 +484,11 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     await expire(filter);
     assert.equal((await call('GET',ref)).issue.voting.result,'verified');
     await call('PATCH',ref+'/status',{token:officer,body:{status:'resolved'},status:400});
-    await call('PATCH',ref+'/status',{token:officer,body:{status:'resolved',note:'Repair complete'}});
+    await call('PATCH',ref+'/status',{token:officer,body:{status:'resolved',note:'Repair complete'},status:400});
+    const proof=new FormData();
+    proof.append('photo',new Blob([Buffer.concat([PNG,Buffer.from('officer repair')])],{type:'image/png'}),'repair.png');
+    const repairPhoto=(await call('POST','/api/uploads',{token:officer,status:201,raw:proof})).imageUrl;
+    await call('PATCH',ref+'/status',{token:officer,body:{status:'resolved',note:'Repair complete',imageUrl:repairPhoto}});
     await cool();
     const form=new FormData();
     form.append('photo',new Blob([PNG],{type:'image/png'}),'new.png');
@@ -500,6 +504,75 @@ test("issues, support, follow, alerts, places and uploads against seeded demo da
     await cool();
     await reopen(asha,3,409,{imageUrl});
     assert.equal((await call('GET',ref)).issue.voting.reopens,3);
+  });
+
+  await t.test('photo-proof resolution, before and after, reopened queue, accept and resolve again', async () => {
+    const {closeExpiredVotes}=await import('../dist/services/issue.service.js');
+    const issues=mongoose.connection.collection('issues');
+    // Each upload gets different bytes, because reopening rejects reused evidence.
+    const upload=async (token,tag)=>{
+      const form=new FormData();
+      form.append('photo',new Blob([Buffer.concat([PNG,Buffer.from(tag)])],{type:'image/png'}),tag+'.png');
+      return (await call('POST','/api/uploads',{token,status:201,raw:form})).imageUrl;
+    };
+    const before=await upload(asha,'before');
+    const report=await call('POST','/api/issues',{token:asha,status:201,body:{
+      title:'Broken manhole cover',category:'drainage',latitude:19.5,longitude:75,imageUrl:before}});
+    const url='/api/issues/'+report.id;
+    const status=url+'/status';
+    assert.deepEqual(report.resolutions,[]);
+    assert.equal(report.reopens,0);
+    assert.equal(report.lastReopen,null);
+    // A fresh resident: an earlier test turns off Ravi's update alerts.
+    const follower=await login('resident5');
+    await call('POST',url+'/follow',{token:follower});
+    const followerAlerts=async ()=>(await call('GET','/api/alerts',{token:follower})).alerts.filter(a=>a.issueId===report.id);
+
+    await call('PATCH',status,{token:officer,body:{status:'in_progress',note:'Crew assigned',team:'Drainage'}});
+    await call('PATCH',status,{token:officer,body:{status:'resolved',note:'Replaced the cover'},status:400});
+    const after=await upload(officer,'after-1');
+    await call('PATCH',status,{token:officer,body:{status:'resolved',imageUrl:after},status:400});
+    await call('PATCH',status,{token:officer,body:{status:'resolved',note:'Replaced the cover',imageUrl:before},status:400});
+    const resolved=(await call('PATCH',status,{token:officer,body:{status:'resolved',note:'Replaced the cover',imageUrl:after}})).issue;
+    assert.equal(resolved.status,'resolved');
+    assert.equal(resolved.imageUrl,before,'the report photo stays as the before photo');
+    assert.equal(resolved.resolutions.length,1);
+    assert.equal(resolved.resolutions[0].imageUrl,after);
+    assert.equal(resolved.resolutions[0].note,'Replaced the cover');
+    assert.equal(resolved.resolutions[0].team,'Drainage');
+    const resolvedAlert=(await followerAlerts()).find(a=>a.title.endsWith('Resolved with photo proof'));
+    assert.ok(resolvedAlert,'followers hear about the resolution');
+    assert.match(resolvedAlert.source,/Following/);
+
+    await issues.updateOne({code:report.code},{$set:{closedAt:new Date(Date.now()-8*86400000)}});
+    const reopened=(await call('GET','/api/issues?reopened=true')).issues;
+    assert.ok(!reopened.some(i=>i.id===report.id),'not reopened yet');
+    const evidence=await upload(asha,'still-broken');
+    const reopenedIssue=(await call('POST',url+'/reopen',{token:asha,body:{round:resolved.round,note:'The new cover is already cracked',imageUrl:evidence}})).issue;
+    assert.equal(reopenedIssue.reopens,1);
+    assert.equal(reopenedIssue.lastReopen.note,'The new cover is already cracked');
+    assert.equal(reopenedIssue.lastReopen.imageUrl,evidence);
+    assert.equal(reopenedIssue.lastReopen.isVideo,false);
+    assert.equal(reopenedIssue.resolutions[0].imageUrl,after,'earlier resolution photos stay available');
+    const queue=(await call('GET','/api/issues?reopened=true',{token:officer})).issues;
+    assert.ok(queue.some(i=>i.id===report.id));
+    assert.ok(queue.every(i=>i.reopens>0 && !['resolved','unconfirmed'].includes(i.status)));
+
+    const accepted=(await call('PATCH',status,{token:officer,body:{status:'in_progress',note:'Reopened case accepted'}})).issue;
+    assert.equal(accepted.status,'in_progress');
+    assert.ok((await followerAlerts()).some(a=>a.title.endsWith('Reopened case accepted, work restarted')));
+    await issues.updateOne({code:report.code},{$set:{voteEnd:new Date(Date.now()-500)}});
+    await closeExpiredVotes();
+    const working=(await call('GET',url)).issue;
+    assert.equal(working.status,'in_progress','an accepted case is not auto-closed when voting ends');
+    assert.equal(working.voting.result,'unconfirmed');
+    assert.match(working.history[0].description,/Work continues/);
+
+    const afterAgain=await upload(officer,'after-2');
+    await call('PATCH',status,{token:officer,body:{status:'resolved',note:'Replaced again',imageUrl:after},status:400});
+    const second=(await call('PATCH',status,{token:officer,body:{status:'resolved',note:'Installed a reinforced cover',imageUrl:afterAgain}})).issue;
+    assert.deepEqual(second.resolutions.map(r=>r.imageUrl),[afterAgain,after]);
+    assert.ok(!(await call('GET','/api/issues?reopened=true')).issues.some(i=>i.id===report.id),'resolved again leaves the reopened list');
   });
 
   await t.test('60 nearby residents verify at exactly 30 confirmations', async () => {

@@ -25,7 +25,7 @@ the endpoint works without a token but fills in `isSaved` / `isSupported` when o
 | POST | `/issues` | yes | Report an issue. Body: `category`, `title`, `description?`, `latitude`, `longitude`, `locationLabel?`, `imageUrl?`, `severity?`, `dangerToLife?` (from `/uploads`). Automatically follows the report and returns the issue (201). |
 | POST / DELETE | `/issues/:id/support` | yes | Support or withdraw support. Idempotent. Returns `{issue}`. |
 | POST / DELETE | `/issues/:id/follow` | yes | Follow or unfollow. Idempotent. Returns `{issue}`. |
-| PATCH | `/issues/:id/status` | officer, moderator | Body: `status`, `note?`, `team?`, `imageUrl?`, `severity?`. Adds a history entry and alerts followers and the reporter. |
+| PATCH | `/issues/:id/status` | officer, moderator | Body: `status`, `note?`, `team?`, `imageUrl?`, `severity?`. Adds a history entry and alerts followers and the reporter. Resolving needs photo proof (see below). |
 | POST | `/uploads` | yes | `multipart/form-data`, field `photo` (JPEG, PNG or WebP for reports, also MP4 for reopening, 5 MB max). Returns `{imageUrl}`. |
 
 Issue fields: `id, code, title, description, address, category, status, latitude, longitude,
@@ -63,6 +63,22 @@ Officer repair submission or closure supersedes voting. Officers must supply a r
 Use the status endpoint with an uploaded photo URL and team name for evidence.
 History entries include `team` and `imageUrl`. A new note or assignment can keep the same status.
 Search includes category labels. Use `sort=support` for descending supporter count.
+
+## Officer workflow
+
+- **Reopened queue:** `GET /issues?reopened=true` lists issues citizens reopened that are not closed
+  again. It combines with the other filters, for example `&severity=critical`.
+- **Resolving with photo proof:** moving an issue to `resolved` needs an `imageUrl` taken after the repair
+  and a `note`. The photo must be a new upload, not the report photo or any earlier evidence. Notices
+  only need a note. Followers and the reporter get a "Resolved with photo proof" alert.
+- **Before and after:** every issue returns `resolutions`, newest first:
+  `[{imageUrl, note, team, at}]`. `imageUrl` on the issue is the before photo and `resolutions[0]` is the
+  latest after photo. Older entries are resolutions from before the case was reopened.
+- **Reopened cases:** every issue returns `reopens` and `lastReopen`
+  (`{at, note, imageUrl, isVideo}` or `null`) with the citizen's newest evidence.
+- **Accepting a reopened case:** moving it to `in_progress` alerts followers with "Reopened case
+  accepted, work restarted". While an officer has a case `in_progress`, a vote that ends without enough
+  confirmations records the result but keeps the case open, so it can still be resolved with proof.
 
 ## Severity and credibility
 

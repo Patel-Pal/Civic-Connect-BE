@@ -120,17 +120,21 @@ async function settle(i: IssueLean): Promise<IssueLean> {
   const {required} = threshold(i.electorate?.length ?? 0,i.votePercent);
   const result = decision(counts, required);
   const review = result === 'manual_review' || result === 'resolution_review';
-  const status = result === 'disputed' || result === 'unconfirmed' ? result : i.status;
+  // An officer already working on the case keeps it open when residents do
+  // not confirm it in time, so the work can still be resolved with proof.
+  const keepWorking = result === 'unconfirmed' && i.status === 'in_progress';
+  const status = keepWorking ? i.status : result === 'disputed' || result === 'unconfirmed' ? result : i.status;
   const title = {
     verified:'Community verified', disputed:'Disputed', unconfirmed:'Unconfirmed',
     manual_review:'Manual review', resolution_review:'Resolution review required',
   }[result];
   const description = [
     counts.present+' confirmed', counts.absent+' incorrect', counts.resolved+' already resolved',
-    counts.unsure+' unable to verify', required+' required'
+    counts.unsure+' unable to verify', required+' required',
+    ...(keepWorking ? ['Work continues because an officer accepted the case'] : []),
   ].join(' · ');
   const updated = await Issue.findOneAndUpdate({_id:i._id,status:i.status,voteEnd:i.voteEnd,result:{$exists:false},__v:i.__v ?? {$exists:false}},
-    {$unset: review ? {} : {reviewFlaggedAt:1},$set:{status,result,...(review && {reviewFlaggedAt:i.voteEnd}),...(result==='unconfirmed' && {closedAt:i.voteEnd})},$inc:{__v:1},
+    {$unset: review ? {} : {reviewFlaggedAt:1},$set:{status,result,...(review && {reviewFlaggedAt:i.voteEnd}),...(status==='unconfirmed' && {closedAt:i.voteEnd})},$inc:{__v:1},
       $push:{history:{title,status,at:i.voteEnd,description}}},
     {new:true}).lean<IssueLean>();
   if (!updated) return findIssue(String(i._id));
@@ -177,6 +181,9 @@ export async function serializeIssues(issues: IssueLean[], viewer: Viewer) {
       isMine: !!viewer.userId && viewer.userId === String(i.reporterId),
       imageUrl: i.imageUrl ? viewer.base + i.imageUrl : null,
       distanceMeters: i.distanceMeters === undefined ? null : Math.round(i.distanceMeters),
+      reopens: i.reopens ?? 0,
+      lastReopen: lastReopenOf(i, viewer),
+      resolutions: resolutionsOf(i, viewer),
       history: [...i.history].reverse().map((h, index) => ({
         team: h.team ?? null,
         imageUrl: h.imageUrl ? viewer.base + h.imageUrl : null,
@@ -188,6 +195,36 @@ export async function serializeIssues(issues: IssueLean[], viewer: Viewer) {
       })),
     };
   });
+}
+
+/** Absolute link for a stored upload path, or null. */
+function mediaUrl(viewer: Viewer, value?: string): string | null {
+  return value ? viewer.base + value : null;
+}
+
+/**
+ * Every resolution an officer recorded, newest first. The first one is the
+ * current "after" photo when the issue is resolved; the rest are earlier
+ * resolutions from before the case was reopened.
+ */
+function resolutionsOf(i: IssueLean, viewer: Viewer) {
+  return i.history
+    .filter(h => h.status === "resolved" && h.title === STATUS_LABELS.resolved)
+    .reverse()
+    .map(h => ({ imageUrl: mediaUrl(viewer, h.imageUrl), note: h.description, team: h.team ?? null, at: h.at }));
+}
+
+/** The newest reopen request with the citizen's evidence, if the issue was ever reopened. */
+function lastReopenOf(i: IssueLean, viewer: Viewer) {
+  if (!i.reopens) return null;
+  const entry = [...i.history].reverse().find(h => h.title === "Reopened");
+  if (!entry) return null;
+  return {
+    at: entry.at,
+    note: entry.description,
+    imageUrl: mediaUrl(viewer, entry.imageUrl),
+    isVideo: !!entry.imageUrl?.endsWith(".mp4"),
+  };
 }
 
 export async function serializeIssue(issue: IssueLean, viewer: Viewer) {
@@ -215,6 +252,8 @@ export interface ListQuery {
   sort: "nearest" | "newest" | "support" | "relevant";
   /** Only issues with one of these severities. */
   severities?: Severity[];
+  /** Only issues that citizens reopened and that are not closed again. */
+  reopened?: boolean;
   page: number;
   limit: number;
 }
@@ -263,6 +302,10 @@ export async function listIssues(query: ListQuery, viewer: Viewer) {
   const match: Record<string, unknown> = {};
   if (query.category) match.category = query.category;
   if (query.status) match.status = query.status;
+  if (query.reopened) {
+    match.reopens = { $gt: 0 };
+    if (!query.status) match.status = { $nin: ["resolved", "unconfirmed"] };
+  }
   if (query.since) match.createdAt = { $gte: query.since };
   if (query.severities?.length) {
     // Issues saved before severity existed count as moderate.
@@ -506,13 +549,22 @@ export async function changeStatus(
   team?: string,
   imageUrl?: string,
   severity?: Severity,
+  /** Officer requests through the API must prove a resolution with a photo and a note. */
+  requireProof = false,
 ) {
   validatePhoto(imageUrl);
   const issue = await findIssue(ref);
   if (['resolved','unconfirmed'].includes(issue.status) && status !== issue.status)
     throw new ApiError(409,'Reopen this incident with new evidence first.');
-  if (status === 'resolved' && issue.status !== status && !imageUrl && !note?.trim())
+  const resolving = status === 'resolved' && issue.status !== status;
+  if (resolving && !imageUrl && !note?.trim())
     throw new ApiError(400,'Attach a repair photo or provide a resolution note.');
+  if (resolving && requireProof && issue.category !== 'notice') {
+    if (!imageUrl) throw new ApiError(400,'Attach a photo taken after the repair.');
+    if (!note?.trim()) throw new ApiError(400,'Add a resolution note describing the repair.');
+  }
+  if (resolving && imageUrl && (issue.imageUrl === imageUrl || issue.history.some(h => h.imageUrl === imageUrl)))
+    throw new ApiError(400,'Upload a new photo of the completed repair.');
   const severityChanged = !!severity &&
     (severity !== issue.severity || issue.severitySource !== "officer");
   if (issue.status === status && !note && !team && !imageUrl && !severityChanged) {
@@ -547,7 +599,10 @@ export async function changeStatus(
   ).lean<IssueLean>();
   if (!updated) throw new ApiError(409, "Issue was just updated. Reload and try again.");
 
-  await notifyIssue(updated, actorId, true);
+  const acceptedReopen = !!issue.reopens && status === 'in_progress' && issue.status !== status;
+  const event = resolving && imageUrl ? 'Resolved with photo proof'
+    : acceptedReopen ? 'Reopened case accepted, work restarted' : undefined;
+  await notifyIssue(updated, actorId, true, event);
   return updated;
 }
 
